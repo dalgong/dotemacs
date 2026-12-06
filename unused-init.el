@@ -1,3 +1,44 @@
+(use-package emacs
+  :ensure nil
+  :preface
+  (defun my-file-completion--prefix ()
+    (cond
+     ((not (minibufferp)) "")
+     (minibuffer-completion-base)
+     (t
+      (let* ((start (minibuffer-prompt-end))
+             (end (point-max))
+             (string (buffer-substring-no-properties start end))
+             (completions (completion-all-sorted-completions start end))
+             (base-size (or (cdr (last completions)) 0)))
+        (substring string 0 base-size)))))
+  (defun my-file-completion-affixation (completions)
+    (let ((p (my-file-completion--prefix)))
+      (mapcar (lambda (c) (list c p "")) completions)))
+  (defun my-file-completion--marginalia-affixate (orig metadata annotator cands)
+    (if (not (eq (completion-metadata-get metadata 'category) 'file))
+        (funcall orig metadata annotator cands)
+      (let* ((prefix (my-file-completion--prefix))
+             ;; Marginalia computes left alignment from candidate widths.
+             ;; Shift it by the extra prefix column so annotations stay aligned.
+             (marginalia-align-offset
+              (if (eq marginalia-align 'left)
+                  (+ marginalia-align-offset (string-width prefix))
+                marginalia-align-offset))
+             (tuples (funcall orig metadata annotator cands)))
+        (mapcar (lambda (tuple) (list (nth 0 tuple) prefix (nth 2 tuple))) tuples))))
+  :custom
+  (completion-category-overrides '((file (styles partial-completion)
+                                         (affixation-function . my-file-completion-affixation))))
+  :config
+  (with-eval-after-load 'marginalia
+    (advice-add 'marginalia--affixate :around 'my-file-completion--marginalia-affixate))
+  (advice-add 'other-window :before
+              (lambda (&rest _)
+                (when (and (one-window-p 'nomini) (called-interactively-p 'interactive))
+                  (if (or (not window-system) (= 1 (length (frame-list))))
+                      (switch-to-buffer nil)
+                    (other-frame 1))))))
 (defun mouse-run-command-dwim ()
   (interactive)
   (let ((s (get-current-active-selection)))
@@ -223,6 +264,31 @@
   :bind (:map goto-map ("=" . ediff-current-file))
   :custom
   (ediff-window-setup-function 'ediff-setup-windows-plain))
+(use-package eyebrowse
+  :hook (after-init . eyebrowse-mode)
+  :init
+  (setq eyebrowse-keymap-prefix (kbd "C-z"))
+  :bind ( :map eyebrowse-mode-map
+          ("C-M-." . eyebrowse-next-window-config)
+          ("C-M-," . eyebrowse-prev-window-config)
+          :map eyebrowse-mode-prefix-map
+          ("C-z" . eyebrowse-last-window-config))
+  :custom
+  (eyebrowse-new-workspace t)
+  :config
+  (defvar eyebrowse-slot-to-register-function 'ignore)
+  (cl-loop for i from 0 to 9 do (define-key global-map (read-kbd-macro (format "C-c %d" i)) 'eyebrowse-dwim))
+  (defun eyebrowse-dwim ()
+    (interactive)
+    (let* ((c (logand ?\xff last-command-event))
+           (slot (- c ?0))
+           (switch-only (eyebrowse--window-config-present-p slot))
+           (reg (funcall eyebrowse-slot-to-register-function
+                         (if (= slot 0) (eyebrowse--get 'current-slot) slot))))
+      (unless (= slot 0)
+        (eyebrowse-switch-to-window-config slot))
+      (when (and (not switch-only) reg (get-register reg))
+        (jump-to-register reg)))))
 (use-package gptel
   :bind (("C-c RET"     . gptel-send)
          ("C-c C-RET"   . gptel))
@@ -327,10 +393,7 @@
           ("<down>" . icomplete-forward-completions) ("C-n"    . icomplete-forward-completions)
           ("<up>"   . icomplete-backward-completions)("C-p"    . icomplete-backward-completions)
 	  ("M-/"    . (lambda () (interactive) (command-here 'consult-find)))
-          ("C-`"    . command-here)
-          ("C-z"    . command-here)
-          ("M-s g"  . command-here)
-          ("M-s r"  . command-here))
+          ("M-P"    . consult-toggle-preview))
   :config
   (setq icomplete-scroll t)
   (advice-add 'icomplete-ret :before
@@ -338,16 +401,25 @@
                 (when (equal (icomplete--field-string) icomplete--initial-input)
                   (exit-minibuffer))))
   (advice-add 'completion-at-point :after 'minibuffer-hide-completions)
+  (dolist (k '("M-!" "M-&" "M-C" "C-`" "M-s M-g" "M-s M-r"))
+    (keymap-set icomplete-minibuffer-map k 'command-here))
   (defun command-here (&optional cmd)
     (interactive)
     (icomplete-force-complete)
     (run-at-time
      0 nil
-     (lambda (cmd dir) (let ((default-directory dir))
-                         (call-interactively cmd)))
+     (lambda (cmd dir) (let ((default-directory dir)) (setq this-command cmd)))
      (or cmd (lookup-key global-map (this-command-keys)))
      (file-name-directory (substitute-in-file-name (minibuffer-contents-no-properties))))
-    (abort-recursive-edit)))
+    (abort-recursive-edit))
+  (defun consult-toggle-preview ()
+    "Command to enable/disable preview."
+    (interactive)
+    (if consult-toggle-preview-orig
+        (setq consult--preview-function consult-toggle-preview-orig
+              consult-toggle-preview-orig nil)
+      (setq consult-toggle-preview-orig consult--preview-function
+            consult--preview-function #'ignore))))
 (use-package cua-base
   :hook (after-init . cua-mode)
   :custom
@@ -1396,13 +1468,12 @@
          ("C-j"   . vertico-exit-input)
          ("DEL"   . vertico-directory-delete-char)
          ("M-/"   . (lambda () (interactive) (vertico-exit-and-run #'consult-find)))
-         ("C-`"   . vertico-exit-and-run)
-         ("C-\\"  . vertico-exit-and-run)
-         ("M-s g" . vertico-exit-and-run)
-         ("M-s r" . vertico-exit-and-run))
+         ("M-P"   . consult-toggle-preview))
   :custom
   (vertico-count-format nil)
   :config
+  (dolist (k '("M-!" "M-&" "M-C" "C-`" "C-c a" "M-s g" "M-s r"))
+    (keymap-set vertico-map k 'vertico-exit-and-run))
   (defun vertico-exit-and-run (&optional cmd)
     (interactive)
     (vertico-insert)
