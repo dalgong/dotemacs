@@ -1,0 +1,4822 @@
+From 01e5434daa0d75cf60079ca4b541dac3b9cbb6ca Mon Sep 17 00:00:00 2001
+From: Me
+Date: Mon, 21 Dec 2026 12:09:27 -0800
+Subject: [PATCH] Add lazy register-based bytecode translator, VM, and ERT tests
+
+---
+ src/Makefile.in         |    2 +-
+ src/alloc.c             |    5 +
+ src/bytecode.c          | 1521 +++++++++++++++++++++++++-
+ src/data.c              |    3 +
+ src/fns.c               |    6 +
+ src/regbc.c             | 2259 +++++++++++++++++++++++++++++++++++++++
+ src/regbc.h             |  383 +++++++
+ test/src/regbc-tests.el |  439 ++++++++
+ 8 files changed, 4614 insertions(+), 4 deletions(-)
+ create mode 100644 src/regbc.c
+ create mode 100644 src/regbc.h
+ create mode 100644 test/src/regbc-tests.el
+
+diff --git a/src/Makefile.in b/src/Makefile.in
+index e473da24f86..4ea6d95c8a2 100644
+--- a/src/Makefile.in
++++ b/src/Makefile.in
+@@ -457,7 +457,7 @@ base_obj =
+ 	cmds.o casetab.o casefiddle.o indent.o search.o regex-emacs.o undo.o   \
+ 	alloc.o pdumper.o data.o doc.o editfns.o callint.o 		       \
+ 	eval.o floatfns.o fns.o sort.o font.o print.o lread.o $(MODULES_OBJ)   \
+-	syntax.o bytecode.o comp.o $(DYNLIB_OBJ)			       \
++	syntax.o bytecode.o regbc.o comp.o $(DYNLIB_OBJ)			       \
+ 	process.o gnutls.o callproc.o					       \
+ 	region-cache.o sound.o timefns.o atimer.o			       \
+ 	doprnt.o intervals.o textprop.o composite.o xml.o lcms.o $(NOTIFY_OBJ) \
+diff --git a/src/alloc.c b/src/alloc.c
+index 84c4dad8459..6310b097d32 100644
+--- a/src/alloc.c
++++ b/src/alloc.c
+@@ -46,6 +46,7 @@ Copyright (C) 1985-2026 Free Software Foundation, Inc.
+ #include "frame.h"
+ #include "blockinput.h"
+ #include "pdumper.h"
++#include "regbc.h"
+ #include "termhooks.h"		/* For struct terminal.  */
+ #include "itree.h"
+ #ifdef HAVE_WINDOW_SYSTEM
+@@ -1793,6 +1794,8 @@ sweep_strings (void)
+ 	      else
+ 		{
+ 		  /* String is dead.  Put it on the free-list.  */
++		  if (s->u.s.size_byte == -3)
++		    regbc_invalidate_string (s);
+ 		  sdata *data = SDATA_OF_STRING (s);
+ 
+ 		  /* Save the size of S in its sdata so that we know
+@@ -3110,6 +3113,7 @@ cleanup_vector (struct Lisp_Vector *vector)
+     case PVEC_HASH_TABLE:
+       {
+ 	struct Lisp_Hash_Table *h = PSEUDOVEC_STRUCT (vector, Lisp_Hash_Table);
++	regbc_maybe_invalidate_hash_table (h);
+ 	if (h->table_size > 0)
+ 	  {
+ 	    eassert (h->index_bits > 0);
+@@ -7018,6 +7022,7 @@ gc_sweep (void)
+   sweep_symbols ();
+   sweep_buffers ();
+   sweep_vectors ();
++  regbc_sweep_retired ();
+   pdumper_clear_marks ();
+   check_string_bytes (!noninteractive);
+ }
+diff --git a/src/bytecode.c b/src/bytecode.c
+index bfa5bea3a1f..526eb9b2358 100644
+--- a/src/bytecode.c
++++ b/src/bytecode.c
+@@ -23,6 +23,8 @@
+ #include "sysstdio.h"
+ #include "buffer.h"
+ #include "window.h"
++#include "pdumper.h"
++#include "regbc.h"
+ 
+ /* Define BYTE_CODE_SAFE true to enable some minor sanity checking,
+    useful for debugging the byte compiler.  It defaults to false.  */
+@@ -369,13 +371,29 @@ #define BC_STACK_SIZE (512 * 1024 * sizeof (Lisp_Object))
+ 
+   /* In a frame called directly from C, the following two members are NULL.  */
+   Lisp_Object *saved_top;           /* previous stack pointer */
+-  const unsigned char *saved_pc;    /* previous program counter */
++  union {
++    const unsigned char *saved_pc;  /* previous stack-VM program counter */
++    const regbc_insn *saved_rpc;    /* previous register-VM program counter */
++  };
+ 
+   Lisp_Object fun;                  /* current function object */
++  struct regbc_code *regcode;       /* non-NULL iff frame runs register VM */
++  uint8_t extra_pop;                /* 1 if direct Ffuncall fast path added
++                                       an outer funcall backtrace frame.  */
+ 
+   Lisp_Object next_stack[];	    /* data stack of next frame */
+ };
+ 
++bool
++regbc_code_active_p (const struct regbc_code *code)
++{
++  for (struct thread_state *th = all_threads; th; th = th->next_thread)
++    for (struct bc_frame *fp = th->bc.fp; fp && fp->saved_fp; fp = fp->saved_fp)
++      if (fp->regcode == code)
++        return true;
++  return false;
++}
++
+ void
+ init_bc_thread (struct bc_thread_state *bc)
+ {
+@@ -405,7 +423,7 @@ mark_bytecode (struct bc_thread_state *bc)
+ 	break;
+       mark_object (fp->fun);
+       Lisp_Object *frame_base = next_fp->next_stack;
+-      if (top)
++      if (top && !fp->regcode)
+ 	{
+ 	  /* The stack pointer of a frame is known: mark the part of the stack
+ 	     above it conservatively.  This includes any outgoing arguments.  */
+@@ -471,6 +489,1445 @@ #define BC_REG_PC
+ #pragma GCC diagnostic ignored "-Wclobbered"
+ #endif
+ 
++static Lisp_Object
++exec_stack_byte_code (Lisp_Object fun, ptrdiff_t args_template,
++                      ptrdiff_t nargs, Lisp_Object *args);
++
++/* Execute lowered register bytecode RC for FUN using the shared bytecode
++   stack and computed-goto indirect threading.  */
++static Lisp_Object
++exec_reg_byte_code (Lisp_Object fun, struct regbc_code *rc,
++                    ptrdiff_t args_template,
++                    ptrdiff_t nargs, Lisp_Object *args)
++{
++  unsigned char quitcounter = 1;
++  struct bc_thread_state *bc = &current_thread->bc;
++
++  /* Pin register file base R and instruction pointer rpc in callee-saved
++     CPU registers, matching the stack VM's register allocation.  */
++  register Lisp_Object *R BC_REG_TOP = NULL;
++  register const regbc_insn *rpc BC_REG_PC = NULL;
++
++  Lisp_Object *saved_top_arg = NULL;
++  const regbc_insn *saved_rpc_arg = NULL;
++  Lisp_Object *vectorp = NULL;
++  EMACS_INT max_stack_arg = 0;
++  const regbc_insn *insns = NULL;
++  uint8_t saved_extra_pop = 0;
++
++  vectorp = XVECTOR (AREF (fun, CLOSURE_CONSTANTS))->contents;
++  max_stack_arg = XFIXNAT (AREF (fun, CLOSURE_STACK_DEPTH));
++
++ reg_setup_frame_ic: ;
++  insns = rc->insns;
++  Lisp_Object *frame_base = bc->fp->next_stack;
++  struct bc_frame *fp = (struct bc_frame *) (frame_base + max_stack_arg);
++
++  if (REGBC_UNLIKELY ((char *) fp->next_stack > bc->stack_end))
++    error ("Bytecode stack overflow");
++
++  fp->fun = fun;
++  fp->regcode = rc;
++  fp->saved_top = saved_top_arg;
++  fp->saved_rpc = saved_rpc_arg;
++  fp->extra_pop = saved_extra_pop;
++  fp->saved_fp = bc->fp;
++  bc->fp = fp;
++  saved_extra_pop = 0;
++
++  R = frame_base;
++  rpc = insns;
++
++  if (likely (args_template == ((nargs << 8) | nargs)))
++    {
++      switch (nargs)
++        {
++        case 0: break;
++        case 1: R[0] = args[0]; break;
++        case 2: R[0] = args[0]; R[1] = args[1]; break;
++        case 3: R[0] = args[0]; R[1] = args[1]; R[2] = args[2]; break;
++        case 4: R[0] = args[0]; R[1] = args[1]; R[2] = args[2]; R[3] = args[3]; break;
++        default:
++          for (ptrdiff_t i = 0; i < nargs; i++)
++            R[i] = args[i];
++          break;
++        }
++    }
++  else
++    {
++      bool rest = (args_template & 128) != 0;
++      int mandatory = args_template & 127;
++      ptrdiff_t nonrest = args_template >> 8;
++      if (! (mandatory <= nargs && (rest || nargs <= nonrest)))
++        Fsignal (Qwrong_number_of_arguments,
++                 list2 (Fcons (make_fixnum (mandatory), make_fixnum (nonrest)),
++                        make_fixnum (nargs)));
++      ptrdiff_t pushedargs = min (nonrest, nargs);
++      ptrdiff_t ri = 0;
++      for (ptrdiff_t i = 0; i < pushedargs; i++, args++)
++        R[ri++] = *args;
++      if (nonrest < nargs)
++        R[ri++] = Flist (nargs - nonrest, args);
++      else
++        for (ptrdiff_t i = nargs - rest; i < nonrest; i++)
++          R[ri++] = Qnil;
++    }
++
++#ifdef BYTE_CODE_THREADED
++# define RCASE(OP) reg_insn_ ## OP
++# define RNEXT do { insn = *rpc++; goto *(reg_targets[REGBC_OP (insn)]); } while (0)
++# define RFIRST RNEXT;
++  static const void *const reg_targets[256] =
++    {
++      [0 ... 255] = &&reg_insn_default,
++# define RDEFINE(name) [name] = &&reg_insn_ ## name,
++      REGBC_OPS
++# undef RDEFINE
++    };
++#else
++# define RCASE(OP) case OP
++# define RNEXT break
++# define RFIRST switch (REGBC_OP (insn))
++#endif
++
++  while (true)
++    {
++      regbc_insn insn;
++      enum handlertype type;
++      uint32_t target;
++      uint8_t call_dst;
++      Lisp_Object call_fun;
++      Lisp_Object *call_args;
++      ptrdiff_t call_nargs;
++      struct regbc_call_ic *call_ic;
++
++#ifndef BYTE_CODE_THREADED
++      insn = *rpc++;
++#endif
++
++      RFIRST
++        {
++        RCASE (ROP_MOV):
++          R[REGBC_A (insn)] = R[REGBC_B (insn)];
++          RNEXT;
++
++        RCASE (ROP_LOADK):
++          R[REGBC_A (insn)] = vectorp[REGBC_Bx (insn)];
++          RNEXT;
++
++        RCASE (ROP_VARREF):
++          {
++            Lisp_Object v1 = vectorp[REGBC_Bx (insn)], v2;
++            if (XBARE_SYMBOL (v1)->u.s.redirect != SYMBOL_PLAINVAL
++                || (v2 = XBARE_SYMBOL (v1)->u.s.val.value,
++                    BASE_EQ (v2, Qunbound)))
++              v2 = Fsymbol_value (v1);
++            R[REGBC_A (insn)] = v2;
++            RNEXT;
++          }
++
++        RCASE (ROP_VARSET):
++          {
++            Lisp_Object sym = vectorp[REGBC_Bx (insn)];
++            Lisp_Object val = R[REGBC_A (insn)];
++            if (XBARE_SYMBOL (sym)->u.s.redirect == SYMBOL_PLAINVAL
++                && !XBARE_SYMBOL (sym)->u.s.trapped_write)
++              SET_SYMBOL_VAL (XBARE_SYMBOL (sym), val);
++            else
++              set_internal (sym, val, Qnil, SET_INTERNAL_SET);
++            RNEXT;
++          }
++
++        RCASE (ROP_VARBIND):
++          specbind (vectorp[REGBC_Bx (insn)], R[REGBC_A (insn)]);
++          RNEXT;
++
++        RCASE (ROP_UNBIND):
++          unbind_to (specpdl_ref_add (SPECPDL_INDEX (),
++                                      -(ptrdiff_t) REGBC_Bx (insn)),
++                     Qnil);
++          RNEXT;
++
++        RCASE (ROP_CALL_K):
++          {
++            uint32_t w1 = *rpc++;
++            call_dst = REGBC_A (insn);
++            call_args = &R[REGBC_B (insn)];
++            call_nargs = REGBC_C (insn);
++            call_fun = vectorp[w1 & 0xffffu];
++            uint16_t ic_idx = (uint16_t) (w1 >> 16);
++            call_ic = (ic_idx < rc->ncall_ics) ? &rc->call_ics[ic_idx] : NULL;
++            goto reg_docall;
++          }
++
++        RCASE (ROP_CALL_WIDE):
++          call_dst = REGBC_A (insn);
++          call_fun = R[call_dst];
++          call_args = &R[call_dst + 1];
++          call_nargs = (ptrdiff_t) (*rpc++);
++          call_ic = NULL;
++          goto reg_docall;
++
++        RCASE (ROP_CALL):
++          {
++            uint32_t w1 = *rpc++;
++            call_dst = REGBC_A (insn);
++            call_fun = R[REGBC_B (insn)];
++            call_nargs = REGBC_C (insn);
++            call_args = &R[w1 & 0xffu];
++            uint16_t ic_idx = (uint16_t) (w1 >> 16);
++            call_ic = (ic_idx < rc->ncall_ics) ? &rc->call_ics[ic_idx] : NULL;
++          }
++        reg_docall:
++          {
++            maybe_quit ();
++
++            if (REGBC_UNLIKELY (++lisp_eval_depth > max_lisp_eval_depth))
++              {
++                if (max_lisp_eval_depth < 100)
++                  max_lisp_eval_depth = 100;
++                if (lisp_eval_depth > max_lisp_eval_depth)
++                  error ("Lisp nesting exceeds `max-lisp-eval-depth'");
++              }
++
++            specpdl_ref count1 = record_in_backtrace (call_fun,
++                                                      call_args, call_nargs);
++            maybe_gc ();
++            if (REGBC_UNLIKELY (debug_on_next_call))
++              do_debug_on_call (Qlambda, count1);
++
++            Lisp_Object original_fun = call_fun;
++            if (BARE_SYMBOL_P (call_fun))
++              call_fun = XBARE_SYMBOL (call_fun)->u.s.function;
++
++            /* Fast path 1: per-callsite monomorphic IC hit.  */
++            if (likely (call_ic && BASE_EQ (call_ic->fun, call_fun)
++                        && call_ic->epoch == regbc_cache_epoch
++                        && byte_code_register_vm))
++              {
++                saved_top_arg = &R[call_dst];
++                saved_rpc_arg = rpc;
++                saved_extra_pop = 0;
++                fun = call_fun;
++                rc = call_ic->rc;
++                vectorp = call_ic->vectorp;
++                max_stack_arg = call_ic->max_stack;
++                args_template = call_ic->args_template;
++                nargs = call_nargs;
++                args = call_args;
++                goto reg_setup_frame_ic;
++              }
++
++            if (CLOSUREP (call_fun))
++              {
++                Lisp_Object template = AREF (call_fun, CLOSURE_ARGLIST);
++                if (FIXNUMP (template))
++                  {
++                    ptrdiff_t call_tmpl = XFIXNUM (template);
++                    if (byte_code_register_vm)
++                      {
++                        struct regbc_code *call_rc;
++                        Lisp_Object *call_vec;
++                        EMACS_INT call_mstack;
++                        if (EQ (call_fun, bc->fp->fun))
++                          {
++                            call_rc = rc;
++                            call_vec = vectorp;
++                            call_mstack = (Lisp_Object *) bc->fp - R;
++                          }
++                        else
++                          {
++                            call_rc = regbc_lookup_fast (call_fun,
++                                                         AREF (call_fun, CLOSURE_CODE),
++                                                         call_tmpl);
++                            if (call_rc)
++                              {
++                                call_vec = XVECTOR (AREF (call_fun,
++                                                          CLOSURE_CONSTANTS))->contents;
++                                call_mstack = XFIXNAT (AREF (call_fun,
++                                                             CLOSURE_STACK_DEPTH));
++                              }
++                          }
++                        if (call_rc)
++                          {
++                            if (call_ic)
++                              {
++                                call_ic->fun = call_fun;
++                                call_ic->rc = call_rc;
++                                call_ic->vectorp = call_vec;
++                                call_ic->args_template = call_tmpl;
++                                call_ic->max_stack = call_mstack;
++                                call_ic->epoch = regbc_cache_epoch;
++                              }
++                            saved_top_arg = &R[call_dst];
++                            saved_rpc_arg = rpc;
++                            saved_extra_pop = 0;
++                            fun = call_fun;
++                            rc = call_rc;
++                            vectorp = call_vec;
++                            max_stack_arg = call_mstack;
++                            args_template = call_tmpl;
++                            nargs = call_nargs;
++                            args = call_args;
++                            goto reg_setup_frame_ic;
++                          }
++                      }
++
++                    Lisp_Object val = exec_stack_byte_code (call_fun,
++                                                            call_tmpl,
++                                                            call_nargs,
++                                                            call_args);
++                    lisp_eval_depth--;
++                    if (REGBC_UNLIKELY (backtrace_debug_on_exit (specpdl_ptr - 1)))
++                      val = call_debugger (list2 (Qexit, val));
++                    specpdl_ptr--;
++                    R[call_dst] = val;
++                    RNEXT;
++                  }
++              }
++
++            /* Fast path 2: direct (funcall closure args...) without C recursion.  */
++            if (SUBRP (call_fun)
++                && XSUBR (call_fun)->max_args == MANY
++                && XSUBR (call_fun)->function.aMANY == Ffuncall
++                && call_nargs >= 1
++                && byte_code_register_vm)
++              {
++                Lisp_Object orig_inner = call_args[0];
++                Lisp_Object inner = orig_inner;
++                if (BARE_SYMBOL_P (inner))
++                  inner = XBARE_SYMBOL (inner)->u.s.function;
++                struct regbc_code *inner_rc = NULL;
++                Lisp_Object *inner_vec = NULL;
++                EMACS_INT inner_mstack = 0;
++                ptrdiff_t inner_tmpl = 0;
++
++                if (call_ic && BASE_EQ (call_ic->fun, inner)
++                    && call_ic->epoch == regbc_cache_epoch)
++                  {
++                    inner_rc = call_ic->rc;
++                    inner_vec = call_ic->vectorp;
++                    inner_mstack = call_ic->max_stack;
++                    inner_tmpl = call_ic->args_template;
++                  }
++                else if (CLOSUREP (inner))
++                  {
++                    Lisp_Object itmpl = AREF (inner, CLOSURE_ARGLIST);
++                    if (FIXNUMP (itmpl))
++                      {
++                        inner_tmpl = XFIXNUM (itmpl);
++                        inner_rc = regbc_lookup_fast (inner,
++                                                      AREF (inner, CLOSURE_CODE),
++                                                      inner_tmpl);
++                        if (inner_rc)
++                          {
++                            inner_vec = XVECTOR (AREF (inner,
++                                                       CLOSURE_CONSTANTS))->contents;
++                            inner_mstack = XFIXNAT (AREF (inner,
++                                                          CLOSURE_STACK_DEPTH));
++                            if (call_ic)
++                              {
++                                call_ic->fun = inner;
++                                call_ic->rc = inner_rc;
++                                call_ic->vectorp = inner_vec;
++                                call_ic->args_template = inner_tmpl;
++                                call_ic->max_stack = inner_mstack;
++                                call_ic->epoch = regbc_cache_epoch;
++                              }
++                          }
++                      }
++                  }
++
++                if (inner_rc)
++                  {
++                    if (REGBC_UNLIKELY (++lisp_eval_depth > max_lisp_eval_depth))
++                      {
++                        if (max_lisp_eval_depth < 100)
++                          max_lisp_eval_depth = 100;
++                        if (lisp_eval_depth > max_lisp_eval_depth)
++                          xsignal1 (Qexcessive_lisp_nesting,
++                                    make_fixnum (lisp_eval_depth));
++                      }
++                    specpdl_ref count2
++                      = record_in_backtrace (orig_inner, call_args + 1,
++                                             call_nargs - 1);
++                    if (REGBC_UNLIKELY (debug_on_next_call))
++                      do_debug_on_call (Qlambda, count2);
++
++                    saved_top_arg = &R[call_dst];
++                    saved_rpc_arg = rpc;
++                    saved_extra_pop = 1;
++                    fun = inner;
++                    rc = inner_rc;
++                    vectorp = inner_vec;
++                    max_stack_arg = inner_mstack;
++                    args_template = inner_tmpl;
++                    nargs = call_nargs - 1;
++                    args = call_args + 1;
++                    goto reg_setup_frame_ic;
++                  }
++              }
++
++            Lisp_Object val;
++            if (SUBRP (call_fun) && !NATIVE_COMP_FUNCTION_DYNP (call_fun))
++              val = funcall_subr (XSUBR (call_fun), call_nargs, call_args);
++            else
++              val = funcall_general (original_fun, call_nargs, call_args);
++
++            lisp_eval_depth--;
++            if (REGBC_UNLIKELY (backtrace_debug_on_exit (specpdl_ptr - 1)))
++              val = call_debugger (list2 (Qexit, val));
++            specpdl_ptr--;
++
++            R[call_dst] = val;
++            RNEXT;
++          }
++
++        RCASE (ROP_RETURN):
++          {
++            Lisp_Object val = R[REGBC_A (insn)];
++            Lisp_Object *saved_top = bc->fp->saved_top;
++            if (saved_top)
++              {
++                uint8_t ep = bc->fp->extra_pop;
++                lisp_eval_depth--;
++                if (REGBC_UNLIKELY (backtrace_debug_on_exit (specpdl_ptr - 1)))
++                  val = call_debugger (list2 (Qexit, val));
++                specpdl_ptr--;
++                if (REGBC_UNLIKELY (ep))
++                  {
++                    lisp_eval_depth--;
++                    if (REGBC_UNLIKELY (backtrace_debug_on_exit (specpdl_ptr - 1)))
++                      val = call_debugger (list2 (Qexit, val));
++                    specpdl_ptr--;
++                  }
++
++                rpc = bc->fp->saved_rpc;
++                struct bc_frame *prev_fp = bc->fp->saved_fp;
++                bc->fp = prev_fp;
++
++                R = prev_fp->saved_fp->next_stack;
++                rc = prev_fp->regcode;
++                insns = rc->insns;
++                vectorp = XVECTOR (AREF (prev_fp->fun,
++                                         CLOSURE_CONSTANTS))->contents;
++
++                *saved_top = val;
++                RNEXT;
++              }
++            else
++              {
++                bc->fp = bc->fp->saved_fp;
++                return val;
++              }
++          }
++
++        RCASE (ROP_JMP):
++          target = REGBC_Bx (insn);
++        reg_op_branch:
++          {
++            const regbc_insn *new_rpc = insns + target;
++            quitcounter += new_rpc < rpc;
++            if (!quitcounter)
++              {
++                quitcounter = 1;
++                maybe_gc ();
++                maybe_quit ();
++              }
++            rpc = new_rpc;
++            RNEXT;
++          }
++
++        RCASE (ROP_JFALSE):
++          if (NILP (R[REGBC_A (insn)]))
++            {
++              target = REGBC_Bx (insn);
++              goto reg_op_branch;
++            }
++          RNEXT;
++
++        RCASE (ROP_JTRUE):
++          if (!NILP (R[REGBC_A (insn)]))
++            {
++              target = REGBC_Bx (insn);
++              goto reg_op_branch;
++            }
++          RNEXT;
++
++        /* ---- Fused compare-and-branch (2-word, NaN-exact) ---- */
++        RCASE (ROP_JEQ_EQ):
++          target = *rpc++;
++          if (EQ (R[REGBC_B (insn)], R[REGBC_C (insn)]))
++            goto reg_op_branch;
++          RNEXT;
++
++        RCASE (ROP_JNEQ_EQ):
++          target = *rpc++;
++          if (!EQ (R[REGBC_B (insn)], R[REGBC_C (insn)]))
++            goto reg_op_branch;
++          RNEXT;
++
++        RCASE (ROP_JEQ_EQ_K):
++          target = *rpc++;
++          if (EQ (R[REGBC_B (insn)], vectorp[REGBC_C (insn)]))
++            goto reg_op_branch;
++          RNEXT;
++
++        RCASE (ROP_JNEQ_EQ_K):
++          target = *rpc++;
++          if (!EQ (R[REGBC_B (insn)], vectorp[REGBC_C (insn)]))
++            goto reg_op_branch;
++          RNEXT;
++
++#define REG_NUM_JCC(OP, V2EXPR, FIXCMP, SLOWCMP)                        \
++        RCASE (OP):                                                     \
++          {                                                             \
++            target = *rpc++;                                            \
++            Lisp_Object v1 = R[REGBC_B (insn)];                         \
++            Lisp_Object v2 = (V2EXPR);                                  \
++            bool take;                                                  \
++            if (FIXNUMP (v1) && FIXNUMP (v2))                           \
++              take = (FIXCMP);                                          \
++            else                                                        \
++              take = (SLOWCMP);                                         \
++            if (take)                                                   \
++              goto reg_op_branch;                                       \
++            RNEXT;                                                      \
++          }
++
++        REG_NUM_JCC (ROP_JEQ_NUM,    R[REGBC_C (insn)],
++                     BASE_EQ (v1, v2),
++                     (arithcompare (v1, v2) & Cmp_EQ) != 0)
++        REG_NUM_JCC (ROP_JNE_NUM,    R[REGBC_C (insn)],
++                     !BASE_EQ (v1, v2),
++                     !(arithcompare (v1, v2) & Cmp_EQ))
++        REG_NUM_JCC (ROP_JLSS_NUM,   R[REGBC_C (insn)],
++                     XFIXNUM (v1) < XFIXNUM (v2),
++                     (arithcompare (v1, v2) & Cmp_LT) != 0)
++        REG_NUM_JCC (ROP_JNLSS_NUM,  R[REGBC_C (insn)],
++                     XFIXNUM (v1) >= XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & Cmp_LT))
++        REG_NUM_JCC (ROP_JLE_NUM,    R[REGBC_C (insn)],
++                     XFIXNUM (v1) <= XFIXNUM (v2),
++                     (arithcompare (v1, v2) & (Cmp_LT | Cmp_EQ)) != 0)
++        REG_NUM_JCC (ROP_JNLE_NUM,   R[REGBC_C (insn)],
++                     XFIXNUM (v1) > XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & (Cmp_LT | Cmp_EQ)))
++        REG_NUM_JCC (ROP_JGTR_NUM,   R[REGBC_C (insn)],
++                     XFIXNUM (v1) > XFIXNUM (v2),
++                     (arithcompare (v1, v2) & Cmp_GT) != 0)
++        REG_NUM_JCC (ROP_JNGTR_NUM,  R[REGBC_C (insn)],
++                     XFIXNUM (v1) <= XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & Cmp_GT))
++        REG_NUM_JCC (ROP_JGE_NUM,    R[REGBC_C (insn)],
++                     XFIXNUM (v1) >= XFIXNUM (v2),
++                     (arithcompare (v1, v2) & (Cmp_GT | Cmp_EQ)) != 0)
++        REG_NUM_JCC (ROP_JNGE_NUM,   R[REGBC_C (insn)],
++                     XFIXNUM (v1) < XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & (Cmp_GT | Cmp_EQ)))
++
++        REG_NUM_JCC (ROP_JEQ_NUM_K,  vectorp[REGBC_C (insn)],
++                     BASE_EQ (v1, v2),
++                     (arithcompare (v1, v2) & Cmp_EQ) != 0)
++        REG_NUM_JCC (ROP_JNE_NUM_K,  vectorp[REGBC_C (insn)],
++                     !BASE_EQ (v1, v2),
++                     !(arithcompare (v1, v2) & Cmp_EQ))
++        REG_NUM_JCC (ROP_JLSS_NUM_K, vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) < XFIXNUM (v2),
++                     (arithcompare (v1, v2) & Cmp_LT) != 0)
++        REG_NUM_JCC (ROP_JNLSS_NUM_K,vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) >= XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & Cmp_LT))
++        REG_NUM_JCC (ROP_JLE_NUM_K,  vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) <= XFIXNUM (v2),
++                     (arithcompare (v1, v2) & (Cmp_LT | Cmp_EQ)) != 0)
++        REG_NUM_JCC (ROP_JNLE_NUM_K, vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) > XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & (Cmp_LT | Cmp_EQ)))
++        REG_NUM_JCC (ROP_JGTR_NUM_K, vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) > XFIXNUM (v2),
++                     (arithcompare (v1, v2) & Cmp_GT) != 0)
++        REG_NUM_JCC (ROP_JNGTR_NUM_K,vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) <= XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & Cmp_GT))
++        REG_NUM_JCC (ROP_JGE_NUM_K,  vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) >= XFIXNUM (v2),
++                     (arithcompare (v1, v2) & (Cmp_GT | Cmp_EQ)) != 0)
++        REG_NUM_JCC (ROP_JNGE_NUM_K, vectorp[REGBC_C (insn)],
++                     XFIXNUM (v1) < XFIXNUM (v2),
++                     !(arithcompare (v1, v2) & (Cmp_GT | Cmp_EQ)))
++#undef REG_NUM_JCC
++
++#define REG_SWITCH_BODY(TBLEXPR)                                        \
++          {                                                             \
++            Lisp_Object v1 = R[REGBC_B (insn)];                         \
++            Lisp_Object jmp_table = (TBLEXPR);                          \
++            struct Lisp_Hash_Table *h = XHASH_TABLE (jmp_table);        \
++            EMACS_INT byte_pc = -1;                                     \
++            if (h->count <= 5 && !h->test->cmpfn                        \
++                && !symbols_with_pos_enabled)                           \
++              {                                                         \
++                for (ptrdiff_t i = h->count - 1; i >= 0; i--)           \
++                  if (BASE_EQ (v1, HASH_KEY (h, i)))                    \
++                    {                                                   \
++                      byte_pc = XFIXNUM (HASH_VALUE (h, i));            \
++                      break;                                            \
++                    }                                                   \
++              }                                                         \
++            else                                                        \
++              {                                                         \
++                ptrdiff_t i = hash_find (h, v1);                        \
++                if (i >= 0)                                             \
++                  byte_pc = XFIXNUM (HASH_VALUE (h, i));                \
++              }                                                         \
++            if (byte_pc >= 0)                                           \
++              {                                                         \
++                if (!rc->byte_to_reg_pc                                 \
++                    || (uint32_t) byte_pc >= rc->byte_len               \
++                    || rc->byte_to_reg_pc[byte_pc] == REGBC_INVALID_PC) \
++                  error ("Invalid byte-code switch target");            \
++                target = rc->byte_to_reg_pc[byte_pc];                   \
++                goto reg_op_branch;                                     \
++              }                                                         \
++            RNEXT;                                                      \
++          }
++
++        RCASE (ROP_SWITCH):   REG_SWITCH_BODY (R[REGBC_C (insn)])
++        RCASE (ROP_SWITCH_K): REG_SWITCH_BODY (vectorp[REGBC_C (insn)])
++
++        RCASE (ROP_SWITCH_FAST):
++          {
++            const struct regbc_switch *sw = &rc->switches[REGBC_A (insn)];
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object tbl = vectorp[sw->const_idx];
++            if (likely (sw->valid && BASE_EQ (tbl, sw->orig_table)
++                        && !symbols_with_pos_enabled))
++              {
++                uint32_t idx
++                  = (uint32_t) (((uintptr_t) XLI (v1) * 11400714819323198485ULL)
++                                >> sw->shift);
++                const struct regbc_sw_slot *slots = sw->slots;
++                uint32_t mask = sw->mask;
++                for (;;)
++                  {
++                    Lisp_Object k = slots[idx].key;
++                    if (BASE_EQ (k, v1))
++                      {
++                        uint32_t t = slots[idx].target_rpc;
++                        if (likely (sw->all_forward))
++                          {
++                            rpc = insns + t;
++                            RNEXT;
++                          }
++                        target = t;
++                        goto reg_op_branch;
++                      }
++                    if (BASE_EQ (k, HASH_UNUSED_ENTRY_KEY))
++                      RNEXT;
++                    idx = (idx + 1) & mask;
++                  }
++              }
++            REG_SWITCH_BODY (tbl)
++          }
++#undef REG_SWITCH_BODY
++
++        /* ---- Handlers & unwind ---- */
++        RCASE (ROP_PUSH_CATCH):
++          type = CATCHER;
++          goto reg_pushhandler;
++        RCASE (ROP_PUSH_CONDCASE):
++          type = CONDITION_CASE;
++        reg_pushhandler:
++          {
++            uint8_t dest_reg = REGBC_A (insn);
++            uint8_t cond_reg = REGBC_B (insn);
++            uint32_t htarget = *rpc++;
++            struct handler *c = push_handler (R[cond_reg], type);
++            c->bytecode_dest = (int) htarget;
++            c->bytecode_top = &R[dest_reg];
++
++            if (sys_setjmp (c->jmp))
++              {
++                quitcounter = (unsigned char) -1;
++                struct handler *h = handlerlist;
++                handlerlist = h->next;
++                *h->bytecode_top = h->val;
++                bc = &current_thread->bc;
++                struct bc_frame *cur_fp = bc->fp;
++                R = cur_fp->saved_fp->next_stack;
++                rc = cur_fp->regcode;
++                insns = rc->insns;
++                vectorp = XVECTOR (AREF (cur_fp->fun,
++                                         CLOSURE_CONSTANTS))->contents;
++                rpc = insns + h->bytecode_dest;
++                RNEXT;
++              }
++            RNEXT;
++          }
++
++        RCASE (ROP_POP_HANDLER):
++          handlerlist = handlerlist->next;
++          RNEXT;
++
++        RCASE (ROP_UNWIND_PROTECT):
++          {
++            Lisp_Object handler = R[REGBC_B (insn)];
++            record_unwind_protect (FUNCTIONP (handler) ? bcall0 : prog_ignore,
++                                   handler);
++            RNEXT;
++          }
++
++        RCASE (ROP_SAVE_EXCURSION):
++          record_unwind_protect_excursion ();
++          RNEXT;
++
++        RCASE (ROP_SAVE_CURRENT_BUFFER):
++          record_unwind_current_buffer ();
++          RNEXT;
++
++        RCASE (ROP_SAVE_RESTRICTION):
++          record_unwind_protect (save_restriction_restore,
++                                 save_restriction_save ());
++          RNEXT;
++
++        RCASE (ROP_SAVE_WINDOW_EXCURSION):
++          {
++            specpdl_ref count1 = SPECPDL_INDEX ();
++            record_unwind_protect (restore_window_configuration,
++                                   Fcurrent_window_configuration (Qnil));
++            Lisp_Object res = Fprogn (R[REGBC_B (insn)]);
++            R[REGBC_A (insn)] = unbind_to (count1, res);
++            RNEXT;
++          }
++
++        RCASE (ROP_CATCH_OLD):
++          R[REGBC_A (insn)]
++            = internal_catch (R[REGBC_B (insn)], eval_sub, R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CONDCASE_OLD):
++          {
++            uint8_t dreg = (uint8_t) (*rpc++);
++            R[REGBC_A (insn)]
++              = internal_lisp_condition_case (R[REGBC_B (insn)],
++                                              R[REGBC_C (insn)],
++                                              R[dreg]);
++            RNEXT;
++          }
++
++        RCASE (ROP_TEMP_OUT_SETUP):
++          {
++            Lisp_Object s = R[REGBC_B (insn)];
++            CHECK_STRING (s);
++            temp_output_buffer_setup (SSDATA (s));
++            R[REGBC_A (insn)] = Vstandard_output;
++            RNEXT;
++          }
++
++        RCASE (ROP_TEMP_OUT_SHOW):
++          {
++            Lisp_Object buf = R[REGBC_B (insn)];
++            Lisp_Object v1 = R[REGBC_C (insn)];
++            temp_output_buffer_show (buf);
++            R[REGBC_A (insn)] = v1;
++            unbind_to (specpdl_ref_add (SPECPDL_INDEX (), -1), Qnil);
++            RNEXT;
++          }
++
++        RCASE (ROP_INTERACTIVE_P):
++          R[REGBC_A (insn)] = call0 (Qinteractive_p);
++          RNEXT;
++
++        /* ---- Unary ops ---- */
++        RCASE (ROP_CAR):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            if (CONSP (v))
++              R[REGBC_A (insn)] = XCAR (v);
++            else if (NILP (v))
++              R[REGBC_A (insn)] = Qnil;
++            else
++              {
++                record_in_backtrace (Qcar, &v, 1);
++                wrong_type_argument (Qlistp, v);
++              }
++            RNEXT;
++          }
++
++        RCASE (ROP_CDR):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            if (CONSP (v))
++              R[REGBC_A (insn)] = XCDR (v);
++            else if (NILP (v))
++              R[REGBC_A (insn)] = Qnil;
++            else
++              {
++                record_in_backtrace (Qcdr, &v, 1);
++                wrong_type_argument (Qlistp, v);
++              }
++            RNEXT;
++          }
++
++        RCASE (ROP_CAR_SAFE):
++          R[REGBC_A (insn)] = CAR_SAFE (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CDR_SAFE):
++          R[REGBC_A (insn)] = CDR_SAFE (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_NOT):
++          R[REGBC_A (insn)] = NILP (R[REGBC_B (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_SYMBOLP):
++          R[REGBC_A (insn)] = SYMBOLP (R[REGBC_B (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_CONSP):
++          R[REGBC_A (insn)] = CONSP (R[REGBC_B (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_STRINGP):
++          R[REGBC_A (insn)] = STRINGP (R[REGBC_B (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_LISTP):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            R[REGBC_A (insn)] = (CONSP (v) || NILP (v)) ? Qt : Qnil;
++            RNEXT;
++          }
++
++        RCASE (ROP_NUMBERP):
++          R[REGBC_A (insn)] = NUMBERP (R[REGBC_B (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_INTEGERP):
++          R[REGBC_A (insn)] = INTEGERP (R[REGBC_B (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_ADD1):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            R[REGBC_A (insn)]
++              = (FIXNUMP (v) && XFIXNUM (v) != MOST_POSITIVE_FIXNUM
++                 ? make_fixnum (XFIXNUM (v) + 1)
++                 : Fadd1 (v));
++            RNEXT;
++          }
++
++        RCASE (ROP_SUB1):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            R[REGBC_A (insn)]
++              = (FIXNUMP (v) && XFIXNUM (v) != MOST_NEGATIVE_FIXNUM
++                 ? make_fixnum (XFIXNUM (v) - 1)
++                 : Fsub1 (v));
++            RNEXT;
++          }
++
++        RCASE (ROP_NEGATE):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            R[REGBC_A (insn)]
++              = (FIXNUMP (v) && XFIXNUM (v) != MOST_NEGATIVE_FIXNUM
++                 ? make_fixnum (- XFIXNUM (v))
++                 : Fminus (1, &v));
++            RNEXT;
++          }
++
++        RCASE (ROP_LENGTH):
++          R[REGBC_A (insn)] = Flength (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_NREVERSE):
++          R[REGBC_A (insn)] = Fnreverse (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_LIST1):
++          R[REGBC_A (insn)] = list1 (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_SYMBOL_VALUE):
++          R[REGBC_A (insn)] = Fsymbol_value (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_SYMBOL_FUNCTION):
++          R[REGBC_A (insn)] = Fsymbol_function (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_GOTO_CHAR):
++          R[REGBC_A (insn)] = Fgoto_char (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_INSERT1):
++          {
++            Lisp_Object v = R[REGBC_B (insn)];
++            R[REGBC_A (insn)] = Finsert (1, &v);
++            RNEXT;
++          }
++
++        RCASE (ROP_CHAR_AFTER):
++          R[REGBC_A (insn)] = Fchar_after (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_INDENT_TO):
++          R[REGBC_A (insn)] = Findent_to (R[REGBC_B (insn)], Qnil);
++          RNEXT;
++
++        RCASE (ROP_SET_BUFFER):
++          R[REGBC_A (insn)] = Fset_buffer (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_FORWARD_CHAR):
++          R[REGBC_A (insn)] = Fforward_char (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_FORWARD_WORD):
++          R[REGBC_A (insn)] = Fforward_word (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_FORWARD_LINE):
++          R[REGBC_A (insn)] = Fforward_line (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CHAR_SYNTAX):
++          R[REGBC_A (insn)] = Fchar_syntax (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_END_OF_LINE):
++          R[REGBC_A (insn)] = Fend_of_line (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_MATCH_BEGINNING):
++          R[REGBC_A (insn)] = Fmatch_beginning (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_MATCH_END):
++          R[REGBC_A (insn)] = Fmatch_end (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_UPCASE):
++          R[REGBC_A (insn)] = Fupcase (R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_DOWNCASE):
++          R[REGBC_A (insn)] = Fdowncase (R[REGBC_B (insn)]);
++          RNEXT;
++
++        /* ---- Nullary ops ---- */
++        RCASE (ROP_POINT):
++          R[REGBC_A (insn)] = make_fixed_natnum (PT);
++          RNEXT;
++
++        RCASE (ROP_POINT_MAX):
++          R[REGBC_A (insn)] = make_fixed_natnum (ZV);
++          RNEXT;
++
++        RCASE (ROP_POINT_MIN):
++          R[REGBC_A (insn)] = make_fixed_natnum (BEGV);
++          RNEXT;
++
++        RCASE (ROP_FOLLOWING_CHAR):
++          R[REGBC_A (insn)] = Ffollowing_char ();
++          RNEXT;
++
++        RCASE (ROP_PRECEDING_CHAR):
++          R[REGBC_A (insn)] = Fprevious_char ();
++          RNEXT;
++
++        RCASE (ROP_CURRENT_COLUMN):
++          R[REGBC_A (insn)] = make_fixed_natnum (current_column ());
++          RNEXT;
++
++        RCASE (ROP_EOLP):
++          R[REGBC_A (insn)] = Feolp ();
++          RNEXT;
++
++        RCASE (ROP_EOBP):
++          R[REGBC_A (insn)] = Feobp ();
++          RNEXT;
++
++        RCASE (ROP_BOLP):
++          R[REGBC_A (insn)] = Fbolp ();
++          RNEXT;
++
++        RCASE (ROP_BOBP):
++          R[REGBC_A (insn)] = Fbobp ();
++          RNEXT;
++
++        RCASE (ROP_CURRENT_BUFFER):
++          R[REGBC_A (insn)] = Fcurrent_buffer ();
++          RNEXT;
++
++        RCASE (ROP_WIDEN):
++          R[REGBC_A (insn)] = Fwiden ();
++          RNEXT;
++
++        /* ---- Binary ops ---- */
++        RCASE (ROP_EQ):
++          R[REGBC_A (insn)]
++            = EQ (R[REGBC_B (insn)], R[REGBC_C (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_EQ_K):
++          R[REGBC_A (insn)]
++            = EQ (R[REGBC_B (insn)], vectorp[REGBC_C (insn)]) ? Qt : Qnil;
++          RNEXT;
++
++        RCASE (ROP_EQUAL):
++          R[REGBC_A (insn)] = Fequal (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_MEMQ):
++          R[REGBC_A (insn)] = Fmemq (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_MEMBER):
++          R[REGBC_A (insn)] = Fmember (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_ASSQ):
++          R[REGBC_A (insn)] = Fassq (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CONS):
++          R[REGBC_A (insn)] = Fcons (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_LIST2):
++          R[REGBC_A (insn)] = list2 (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_NTH):
++          {
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object v2 = R[REGBC_C (insn)];
++            if (RANGED_FIXNUMP (0, v1, SMALL_LIST_LEN_MAX))
++              {
++                Lisp_Object cur = v2;
++                for (EMACS_INT n = XFIXNUM (v1); 0 < n && CONSP (cur); n--)
++                  cur = XCDR (cur);
++                if (CONSP (cur))
++                  R[REGBC_A (insn)] = XCAR (cur);
++                else if (NILP (cur))
++                  R[REGBC_A (insn)] = Qnil;
++                else
++                  {
++                    Lisp_Object err_args[2] = { v1, v2 };
++                    record_in_backtrace (Qnth, err_args, 2);
++                    wrong_type_argument (Qlistp, cur);
++                  }
++              }
++            else
++              R[REGBC_A (insn)] = Fnth (v1, v2);
++            RNEXT;
++          }
++
++        RCASE (ROP_ELT):
++          {
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object v2 = R[REGBC_C (insn)];
++            if (CONSP (v1) && RANGED_FIXNUMP (0, v2, SMALL_LIST_LEN_MAX))
++              {
++                Lisp_Object cur = v1;
++                for (EMACS_INT n = XFIXNUM (v2); 0 < n && CONSP (cur); n--)
++                  cur = XCDR (cur);
++                if (CONSP (cur))
++                  R[REGBC_A (insn)] = XCAR (cur);
++                else if (NILP (cur))
++                  R[REGBC_A (insn)] = Qnil;
++                else
++                  {
++                    Lisp_Object err_args[2] = { v1, v2 };
++                    record_in_backtrace (Qelt, err_args, 2);
++                    wrong_type_argument (Qlistp, cur);
++                  }
++              }
++            else
++              R[REGBC_A (insn)] = Felt (v1, v2);
++            RNEXT;
++          }
++
++        RCASE (ROP_NTHCDR):
++          R[REGBC_A (insn)] = Fnthcdr (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_NCONC):
++          {
++            Lisp_Object tmp[2] = { R[REGBC_B (insn)], R[REGBC_C (insn)] };
++            R[REGBC_A (insn)] = Fnconc (2, tmp);
++            RNEXT;
++          }
++
++#define REG_AREF_BODY(IDXEXPR)                                          \
++          {                                                             \
++            Lisp_Object arrayval = R[REGBC_B (insn)];                   \
++            Lisp_Object idxval = (IDXEXPR);                             \
++            if (!FIXNUMP (idxval))                                      \
++              {                                                         \
++                Lisp_Object err_args[2] = { arrayval, idxval };         \
++                record_in_backtrace (Qaref, err_args, 2);               \
++                wrong_type_argument (Qfixnump, idxval);                 \
++              }                                                         \
++            ptrdiff_t size;                                             \
++            if (((VECTORP (arrayval) && (size = ASIZE (arrayval), true))\
++                 || (RECORDP (arrayval)                                 \
++                     && (size = PVSIZE (arrayval), true))))             \
++              {                                                         \
++                ptrdiff_t idx = XFIXNUM (idxval);                       \
++                if (idx >= 0 && idx < size)                             \
++                  R[REGBC_A (insn)] = AREF (arrayval, idx);             \
++                else                                                    \
++                  {                                                     \
++                    Lisp_Object err_args[2] = { arrayval, idxval };     \
++                    record_in_backtrace (Qaref, err_args, 2);           \
++                    args_out_of_range (arrayval, idxval);               \
++                  }                                                     \
++              }                                                         \
++            else                                                        \
++              R[REGBC_A (insn)] = Faref (arrayval, idxval);             \
++            RNEXT;                                                      \
++          }
++
++        RCASE (ROP_AREF):   REG_AREF_BODY (R[REGBC_C (insn)])
++        RCASE (ROP_AREF_K): REG_AREF_BODY (vectorp[REGBC_C (insn)])
++#undef REG_AREF_BODY
++
++        RCASE (ROP_SETCAR):
++          {
++            Lisp_Object cell = R[REGBC_B (insn)];
++            Lisp_Object newval = R[REGBC_C (insn)];
++            if (!CONSP (cell))
++              {
++                Lisp_Object err_args[2] = { cell, newval };
++                record_in_backtrace (Qsetcar, err_args, 2);
++                wrong_type_argument (Qconsp, cell);
++              }
++            XSETCAR (cell, newval);
++            R[REGBC_A (insn)] = newval;
++            RNEXT;
++          }
++
++        RCASE (ROP_SETCDR):
++          {
++            Lisp_Object cell = R[REGBC_B (insn)];
++            Lisp_Object newval = R[REGBC_C (insn)];
++            if (!CONSP (cell))
++              {
++                Lisp_Object err_args[2] = { cell, newval };
++                record_in_backtrace (Qsetcdr, err_args, 2);
++                wrong_type_argument (Qconsp, cell);
++              }
++            XSETCDR (cell, newval);
++            R[REGBC_A (insn)] = newval;
++            RNEXT;
++          }
++
++        RCASE (ROP_SET):
++          R[REGBC_A (insn)] = Fset (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_FSET):
++          R[REGBC_A (insn)] = Ffset (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_GET):
++          R[REGBC_A (insn)] = Fget (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++#define REG_CMP_OP(OP, V2EXPR, FIXCMP, MASK)                            \
++        RCASE (OP):                                                     \
++          {                                                             \
++            Lisp_Object v1 = R[REGBC_B (insn)];                         \
++            Lisp_Object v2 = (V2EXPR);                                  \
++            if (FIXNUMP (v1) && FIXNUMP (v2))                           \
++              R[REGBC_A (insn)] = (FIXCMP) ? Qt : Qnil;                 \
++            else                                                        \
++              R[REGBC_A (insn)]                                         \
++                = (arithcompare (v1, v2) & (MASK)) ? Qt : Qnil;         \
++            RNEXT;                                                      \
++          }
++
++        REG_CMP_OP (ROP_EQLSIGN,   R[REGBC_C (insn)],       BASE_EQ (v1, v2),             Cmp_EQ)
++        REG_CMP_OP (ROP_EQLSIGN_K, vectorp[REGBC_C (insn)], BASE_EQ (v1, v2),             Cmp_EQ)
++        REG_CMP_OP (ROP_GTR,       R[REGBC_C (insn)],       XFIXNUM (v1) > XFIXNUM (v2),  Cmp_GT)
++        REG_CMP_OP (ROP_GTR_K,     vectorp[REGBC_C (insn)], XFIXNUM (v1) > XFIXNUM (v2),  Cmp_GT)
++        REG_CMP_OP (ROP_LSS,       R[REGBC_C (insn)],       XFIXNUM (v1) < XFIXNUM (v2),  Cmp_LT)
++        REG_CMP_OP (ROP_LSS_K,     vectorp[REGBC_C (insn)], XFIXNUM (v1) < XFIXNUM (v2),  Cmp_LT)
++        REG_CMP_OP (ROP_LEQ,       R[REGBC_C (insn)],       XFIXNUM (v1) <= XFIXNUM (v2), Cmp_LT | Cmp_EQ)
++        REG_CMP_OP (ROP_LEQ_K,     vectorp[REGBC_C (insn)], XFIXNUM (v1) <= XFIXNUM (v2), Cmp_LT | Cmp_EQ)
++        REG_CMP_OP (ROP_GEQ,       R[REGBC_C (insn)],       XFIXNUM (v1) >= XFIXNUM (v2), Cmp_GT | Cmp_EQ)
++        REG_CMP_OP (ROP_GEQ_K,     vectorp[REGBC_C (insn)], XFIXNUM (v1) >= XFIXNUM (v2), Cmp_GT | Cmp_EQ)
++#undef REG_CMP_OP
++
++#define REG_PLUS_BODY(V2EXPR)                                           \
++          {                                                             \
++            Lisp_Object v1 = R[REGBC_B (insn)];                         \
++            Lisp_Object v2 = (V2EXPR);                                  \
++            EMACS_INT res;                                              \
++            if (FIXNUMP (v1) && FIXNUMP (v2)                            \
++                && (res = XFIXNUM (v1) + XFIXNUM (v2),                  \
++                    !FIXNUM_OVERFLOW_P (res)))                          \
++              R[REGBC_A (insn)] = make_fixnum (res);                    \
++            else                                                        \
++              {                                                         \
++                Lisp_Object tmp[2] = { v1, v2 };                        \
++                R[REGBC_A (insn)] = Fplus (2, tmp);                     \
++              }                                                         \
++            RNEXT;                                                      \
++          }
++        RCASE (ROP_PLUS):   REG_PLUS_BODY (R[REGBC_C (insn)])
++        RCASE (ROP_PLUS_K): REG_PLUS_BODY (vectorp[REGBC_C (insn)])
++#undef REG_PLUS_BODY
++
++#define REG_DIFF_BODY(V2EXPR)                                           \
++          {                                                             \
++            Lisp_Object v1 = R[REGBC_B (insn)];                         \
++            Lisp_Object v2 = (V2EXPR);                                  \
++            EMACS_INT res;                                              \
++            if (FIXNUMP (v1) && FIXNUMP (v2)                            \
++                && (res = XFIXNUM (v1) - XFIXNUM (v2),                  \
++                    !FIXNUM_OVERFLOW_P (res)))                          \
++              R[REGBC_A (insn)] = make_fixnum (res);                    \
++            else                                                        \
++              {                                                         \
++                Lisp_Object tmp[2] = { v1, v2 };                        \
++                R[REGBC_A (insn)] = Fminus (2, tmp);                    \
++              }                                                         \
++            RNEXT;                                                      \
++          }
++        RCASE (ROP_DIFF):   REG_DIFF_BODY (R[REGBC_C (insn)])
++        RCASE (ROP_DIFF_K): REG_DIFF_BODY (vectorp[REGBC_C (insn)])
++#undef REG_DIFF_BODY
++
++#define REG_MULT_BODY(V2EXPR)                                           \
++          {                                                             \
++            Lisp_Object v1 = R[REGBC_B (insn)];                         \
++            Lisp_Object v2 = (V2EXPR);                                  \
++            intmax_t res;                                               \
++            if (FIXNUMP (v1) && FIXNUMP (v2)                            \
++                && !ckd_mul (&res, XFIXNUM (v1), XFIXNUM (v2))          \
++                && !FIXNUM_OVERFLOW_P (res))                            \
++              R[REGBC_A (insn)] = make_fixnum (res);                    \
++            else                                                        \
++              {                                                         \
++                Lisp_Object tmp[2] = { v1, v2 };                        \
++                R[REGBC_A (insn)] = Ftimes (2, tmp);                    \
++              }                                                         \
++            RNEXT;                                                      \
++          }
++        RCASE (ROP_MULT):   REG_MULT_BODY (R[REGBC_C (insn)])
++        RCASE (ROP_MULT_K): REG_MULT_BODY (vectorp[REGBC_C (insn)])
++#undef REG_MULT_BODY
++
++        RCASE (ROP_QUO):
++          {
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object v2 = R[REGBC_C (insn)];
++            EMACS_INT res;
++            if (FIXNUMP (v1) && FIXNUMP (v2) && XFIXNUM (v2) != 0
++                && (res = XFIXNUM (v1) / XFIXNUM (v2),
++                    !FIXNUM_OVERFLOW_P (res)))
++              R[REGBC_A (insn)] = make_fixnum (res);
++            else
++              {
++                Lisp_Object tmp[2] = { v1, v2 };
++                R[REGBC_A (insn)] = Fquo (2, tmp);
++              }
++            RNEXT;
++          }
++
++        RCASE (ROP_REM):
++          {
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object v2 = R[REGBC_C (insn)];
++            if (FIXNUMP (v1) && FIXNUMP (v2) && XFIXNUM (v2) != 0)
++              R[REGBC_A (insn)] = make_fixnum (XFIXNUM (v1) % XFIXNUM (v2));
++            else
++              R[REGBC_A (insn)] = Frem (v1, v2);
++            RNEXT;
++          }
++
++        RCASE (ROP_MAX):
++          {
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object v2 = R[REGBC_C (insn)];
++            if (FIXNUMP (v1) && FIXNUMP (v2))
++              R[REGBC_A (insn)] = (XFIXNUM (v2) > XFIXNUM (v1)) ? v2 : v1;
++            else
++              {
++                Lisp_Object tmp[2] = { v1, v2 };
++                R[REGBC_A (insn)] = Fmax (2, tmp);
++              }
++            RNEXT;
++          }
++
++        RCASE (ROP_MIN):
++          {
++            Lisp_Object v1 = R[REGBC_B (insn)];
++            Lisp_Object v2 = R[REGBC_C (insn)];
++            if (FIXNUMP (v1) && FIXNUMP (v2))
++              R[REGBC_A (insn)] = (XFIXNUM (v2) < XFIXNUM (v1)) ? v2 : v1;
++            else
++              {
++                Lisp_Object tmp[2] = { v1, v2 };
++                R[REGBC_A (insn)] = Fmin (2, tmp);
++              }
++            RNEXT;
++          }
++
++        RCASE (ROP_STRING_EQL):
++          R[REGBC_A (insn)]
++            = Fstring_equal (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_STRING_LSS):
++          R[REGBC_A (insn)]
++            = Fstring_lessp (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CONCAT2):
++          {
++            Lisp_Object tmp[2] = { R[REGBC_B (insn)], R[REGBC_C (insn)] };
++            R[REGBC_A (insn)] = Fconcat (2, tmp);
++            RNEXT;
++          }
++
++        RCASE (ROP_SKIP_CHARS_FWD):
++          R[REGBC_A (insn)]
++            = Fskip_chars_forward (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_SKIP_CHARS_BWD):
++          R[REGBC_A (insn)]
++            = Fskip_chars_backward (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_BUFFER_SUBSTRING):
++          R[REGBC_A (insn)]
++            = Fbuffer_substring (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_DELETE_REGION):
++          R[REGBC_A (insn)]
++            = Fdelete_region (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        RCASE (ROP_NARROW_TO_REGION):
++          R[REGBC_A (insn)]
++            = Fnarrow_to_region (R[REGBC_B (insn)], R[REGBC_C (insn)]);
++          RNEXT;
++
++        /* ---- Ternary ops (2-word) ---- */
++#define REG_ASET_BODY(IDXEXPR)                                          \
++          {                                                             \
++            uint8_t dreg = (uint8_t) (*rpc++);                          \
++            Lisp_Object arrayval = R[REGBC_B (insn)];                   \
++            Lisp_Object idxval = (IDXEXPR);                             \
++            Lisp_Object newelt = R[dreg];                               \
++            if (!FIXNUMP (idxval))                                      \
++              {                                                         \
++                Lisp_Object err_args[3] = { arrayval, idxval, newelt }; \
++                record_in_backtrace (Qaset, err_args, 3);               \
++                wrong_type_argument (Qfixnump, idxval);                 \
++              }                                                         \
++            ptrdiff_t size;                                             \
++            if (((VECTORP (arrayval) && (size = ASIZE (arrayval), true))\
++                 || (RECORDP (arrayval)                                 \
++                     && (size = PVSIZE (arrayval), true))))             \
++              {                                                         \
++                ptrdiff_t idx = XFIXNUM (idxval);                       \
++                if (idx >= 0 && idx < size)                             \
++                  {                                                     \
++                    ASET (arrayval, idx, newelt);                       \
++                    R[REGBC_A (insn)] = newelt;                         \
++                  }                                                     \
++                else                                                    \
++                  {                                                     \
++                    Lisp_Object err_args[3] = { arrayval, idxval,       \
++                                                newelt };               \
++                    record_in_backtrace (Qaset, err_args, 3);           \
++                    args_out_of_range (arrayval, idxval);               \
++                  }                                                     \
++              }                                                         \
++            else                                                        \
++              R[REGBC_A (insn)] = Faset (arrayval, idxval, newelt);     \
++            RNEXT;                                                      \
++          }
++
++        RCASE (ROP_ASET):   REG_ASET_BODY (R[REGBC_C (insn)])
++        RCASE (ROP_ASET_K): REG_ASET_BODY (vectorp[REGBC_C (insn)])
++#undef REG_ASET_BODY
++
++        RCASE (ROP_SUBSTRING):
++          {
++            uint8_t dreg = (uint8_t) (*rpc++);
++            R[REGBC_A (insn)]
++              = Fsubstring (R[REGBC_B (insn)], R[REGBC_C (insn)], R[dreg]);
++            RNEXT;
++          }
++
++        RCASE (ROP_SET_MARKER):
++          {
++            uint8_t dreg = (uint8_t) (*rpc++);
++            R[REGBC_A (insn)]
++              = Fset_marker (R[REGBC_B (insn)], R[REGBC_C (insn)], R[dreg]);
++            RNEXT;
++          }
++
++        /* ---- N-ary contiguous slice ops ---- */
++        RCASE (ROP_LIST3):
++          {
++            uint8_t b = REGBC_B (insn);
++            R[REGBC_A (insn)] = list3 (R[b], R[b + 1], R[b + 2]);
++            RNEXT;
++          }
++
++        RCASE (ROP_LIST4):
++          {
++            uint8_t b = REGBC_B (insn);
++            R[REGBC_A (insn)] = list4 (R[b], R[b + 1], R[b + 2], R[b + 3]);
++            RNEXT;
++          }
++
++        RCASE (ROP_LISTN):
++          R[REGBC_A (insn)] = Flist (REGBC_C (insn), &R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CONCAT3):
++          R[REGBC_A (insn)] = Fconcat (3, &R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CONCAT4):
++          R[REGBC_A (insn)] = Fconcat (4, &R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_CONCATN):
++          R[REGBC_A (insn)] = Fconcat (REGBC_C (insn), &R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_INSERTN):
++          R[REGBC_A (insn)] = Finsert (REGBC_C (insn), &R[REGBC_B (insn)]);
++          RNEXT;
++
++        RCASE (ROP_NOP):
++#ifdef BYTE_CODE_THREADED
++        reg_insn_default:
++#else
++        default:
++#endif
++          error ("Invalid register byte-code opcode: %d", REGBC_OP (insn));
++        }
++    }
++
++#undef RCASE
++#undef RNEXT
++#undef RFIRST
++}
++
+ /* Execute the byte-code in FUN.  ARGS_TEMPLATE is the function arity
+    encoded as an integer (the one in FUN is ignored), and ARGS, of
+    size NARGS, should be a vector of the actual arguments.  The
+@@ -479,7 +1936,24 @@ #define BC_REG_PC
+ 
+ Lisp_Object
+ exec_byte_code (Lisp_Object fun, ptrdiff_t args_template,
+-		ptrdiff_t nargs, Lisp_Object *args)
++                ptrdiff_t nargs, Lisp_Object *args)
++{
++#if !BYTE_CODE_SAFE && !defined BYTE_CODE_METER
++  if (byte_code_register_vm)
++    {
++      Lisp_Object bytestr = AREF (fun, CLOSURE_CODE);
++      struct regbc_code *rc
++        = regbc_lookup_fast (fun, bytestr, args_template);
++      if (rc)
++        return exec_reg_byte_code (fun, rc, args_template, nargs, args);
++    }
++#endif
++  return exec_stack_byte_code (fun, args_template, nargs, args);
++}
++
++static Lisp_Object
++exec_stack_byte_code (Lisp_Object fun, ptrdiff_t args_template,
++                      ptrdiff_t nargs, Lisp_Object *args)
+ {
+ #ifdef BYTE_CODE_METER
+   int volatile this_op = 0;
+@@ -517,6 +1991,8 @@ exec_byte_code (Lisp_Object fun, ptrdiff_t args_template,
+   /* Save the function object so that the bytecode and vector are
+      held from removal by the GC. */
+   fp->fun = fun;
++  fp->regcode = NULL;
++  fp->extra_pop = 0;
+   /* Save previous stack pointer and pc in the new frame.  If we came
+      directly from outside, these will be NULL.  */
+   fp->saved_top = top;
+@@ -1819,13 +3295,52 @@ get_byte_code_arity (Lisp_Object args_template)
+ 		rest ? Qmany : make_fixnum (nonrest));
+ }
+ 
++DEFUN ("internal-regbc-stats", Finternal_regbc_stats, Sinternal_regbc_stats,
++       0, 0, 0,
++       doc: /* Return plist of register bytecode VM cache and lowering statistics.  */)
++  (void)
++{
++  return regbc_stats_plist ();
++}
++
++DEFUN ("internal-regbc-disassemble", Finternal_regbc_disassemble,
++       Sinternal_regbc_disassemble, 1, 1, 0,
++       doc: /* Return disassembly string of register bytecode lowered from FUN, or nil.  */)
++  (Lisp_Object fun)
++{
++  return regbc_disassemble_string (fun);
++}
++
++DEFUN ("internal-regbc-reset", Finternal_regbc_reset, Sinternal_regbc_reset,
++       0, 0, 0,
++       doc: /* Clear the private register bytecode cache and reset stats.  */)
++  (void)
++{
++  regbc_reset_cache ();
++  return Qnil;
++}
++
+ void
+ syms_of_bytecode (void)
+ {
+   DEFSYM (Qinteractive_p, "interactive-p");
+ 
++  DEFVAR_BOOL ("byte-code-register-vm", byte_code_register_vm,
++	       doc: /* Non-nil means execute eligible byte-code via the register VM.  */);
++  byte_code_register_vm = true;
++
++  DEFVAR_INT ("byte-code-register-threshold", byte_code_register_threshold,
++	      doc: /* Number of calls before compiling a byte-code function to register code.
++Value 1 converts on first execution.  */);
++  byte_code_register_threshold = 1;
++
+   defsubr (&Sbyte_code);
+   defsubr (&Sinternal_stack_stats);
++  defsubr (&Sinternal_regbc_stats);
++  defsubr (&Sinternal_regbc_disassemble);
++  defsubr (&Sinternal_regbc_reset);
++
++  pdumper_do_now_and_after_load (regbc_reset_cache);
+ 
+ #ifdef BYTE_CODE_METER
+ 
+diff --git a/src/data.c b/src/data.c
+index 681b45d36d1..a308a512e85 100644
+--- a/src/data.c
++++ b/src/data.c
+@@ -33,6 +33,7 @@
+ #include "process.h"
+ #include "frame.h"
+ #include "keymap.h"
++#include "regbc.h"
+ 
+ static void swap_in_symval_forwarding (struct Lisp_Symbol *,
+ 				       struct Lisp_Buffer_Local_Value *);
+@@ -2680,6 +2681,8 @@ DEFUN ("aset", Faset, Saset, 3, 3, 0,
+ 	  if (c > 0xff)
+ 	    error ("Attempt to store non-byte value into unibyte string");
+ 	  SSET (array, idxval, c);
++	  if (string_immovable_p (array))
++	    regbc_invalidate_string (XSTRING (array));
+ 	}
+     }
+   return newelt;
+diff --git a/src/fns.c b/src/fns.c
+index 1858b662771..41f6d47e9c6 100644
+--- a/src/fns.c
++++ b/src/fns.c
+@@ -36,6 +36,7 @@ Copyright (C) 1985-2026 Free Software Foundation, Inc.
+ #include "intervals.h"
+ #include "window.h"
+ #include "gnutls.h"
++#include "regbc.h"
+ 
+ #ifdef HAVE_TREE_SITTER
+ #include "treesit.h"
+@@ -3345,6 +3346,8 @@ DEFUN ("fillarray", Ffillarray, Sfillarray, 2, 2, 0,
+ 	      for (idx = 0; idx < size_byte; idx++)
+ 		*p++ = str[idx % len];
+ 	    }
++	  if (string_immovable_p (array))
++	    regbc_invalidate_string (XSTRING (array));
+ 	}
+     }
+   else if (BOOL_VECTOR_P (array))
+@@ -5920,6 +5923,7 @@ DEFUN ("clrhash", Fclrhash, Sclrhash, 1, 1, 0,
+ {
+   struct Lisp_Hash_Table *h = check_hash_table (table);
+   check_mutable_hash_table (table, h);
++  regbc_maybe_invalidate_hash_table (h);
+   hash_clear (h);
+   /* Be compatible with XEmacs.  */
+   return table;
+@@ -5948,6 +5952,7 @@ DEFUN ("puthash", Fputhash, Sputhash, 3, 3, 0,
+ {
+   struct Lisp_Hash_Table *h = check_hash_table (table);
+   check_mutable_hash_table (table, h);
++  regbc_maybe_invalidate_hash_table (h);
+ 
+   EMACS_UINT hash = hash_from_key (h, key);
+   ptrdiff_t i = hash_find_with_hash (h, key, hash);
+@@ -5966,6 +5971,7 @@ DEFUN ("remhash", Fremhash, Sremhash, 2, 2, 0,
+ {
+   struct Lisp_Hash_Table *h = check_hash_table (table);
+   check_mutable_hash_table (table, h);
++  regbc_maybe_invalidate_hash_table (h);
+   hash_remove_from_table (h, key);
+   return Qnil;
+ }
+diff --git a/src/regbc.c b/src/regbc.c
+new file mode 100644
+index 00000000000..bbdf43df8e3
+--- /dev/null
++++ b/src/regbc.c
+@@ -0,0 +1,2259 @@
++/* Stack-to-register bytecode verifier, compiler, and private execution cache.
++   Canonical stack bytecode in CLOSURE_CODE is never modified.  */
++
++#include <config.h>
++
++#include "lisp.h"
++#include "regbc.h"
++#include "pdumper.h"
++#include "buffer.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Stack bytecode opcode numbers matching src/bytecode.c.  */
++enum stack_bc_op
++{
++  SB_stack_ref = 0,
++  SB_stack_ref1 = 1,
++  SB_stack_ref2 = 2,
++  SB_stack_ref3 = 3,
++  SB_stack_ref4 = 4,
++  SB_stack_ref5 = 5,
++  SB_stack_ref6 = 6,
++  SB_stack_ref7 = 7,
++  SB_varref = 010,
++  SB_varref5 = 015,
++  SB_varref6 = 016,
++  SB_varref7 = 017,
++  SB_varset = 020,
++  SB_varset5 = 025,
++  SB_varset6 = 026,
++  SB_varset7 = 027,
++  SB_varbind = 030,
++  SB_varbind5 = 035,
++  SB_varbind6 = 036,
++  SB_varbind7 = 037,
++  SB_call = 040,
++  SB_call5 = 045,
++  SB_call6 = 046,
++  SB_call7 = 047,
++  SB_unbind = 050,
++  SB_unbind5 = 055,
++  SB_unbind6 = 056,
++  SB_unbind7 = 057,
++
++  SB_pophandler = 060,
++  SB_pushconditioncase = 061,
++  SB_pushcatch = 062,
++
++  SB_nth = 070,
++  SB_symbolp = 071,
++  SB_consp = 072,
++  SB_stringp = 073,
++  SB_listp = 074,
++  SB_eq = 075,
++  SB_memq = 076,
++  SB_not = 077,
++  SB_car = 0100,
++  SB_cdr = 0101,
++  SB_cons = 0102,
++  SB_list1 = 0103,
++  SB_list2 = 0104,
++  SB_list3 = 0105,
++  SB_list4 = 0106,
++  SB_length = 0107,
++  SB_aref = 0110,
++  SB_aset = 0111,
++  SB_symbol_value = 0112,
++  SB_symbol_function = 0113,
++  SB_set = 0114,
++  SB_fset = 0115,
++  SB_get = 0116,
++  SB_substring = 0117,
++  SB_concat2 = 0120,
++  SB_concat3 = 0121,
++  SB_concat4 = 0122,
++  SB_sub1 = 0123,
++  SB_add1 = 0124,
++  SB_eqlsign = 0125,
++  SB_gtr = 0126,
++  SB_lss = 0127,
++  SB_leq = 0130,
++  SB_geq = 0131,
++  SB_diff = 0132,
++  SB_negate = 0133,
++  SB_plus = 0134,
++  SB_max = 0135,
++  SB_min = 0136,
++  SB_mult = 0137,
++
++  SB_point = 0140,
++  SB_save_current_buffer_OBSOLETE = 0141,
++  SB_goto_char = 0142,
++  SB_insert = 0143,
++  SB_point_max = 0144,
++  SB_point_min = 0145,
++  SB_char_after = 0146,
++  SB_following_char = 0147,
++  SB_preceding_char = 0150,
++  SB_current_column = 0151,
++  SB_indent_to = 0152,
++  SB_eolp = 0154,
++  SB_eobp = 0155,
++  SB_bolp = 0156,
++  SB_bobp = 0157,
++  SB_current_buffer = 0160,
++  SB_set_buffer = 0161,
++  SB_save_current_buffer = 0162,
++  SB_interactive_p = 0164,
++  SB_forward_char = 0165,
++  SB_forward_word = 0166,
++  SB_skip_chars_forward = 0167,
++  SB_skip_chars_backward = 0170,
++  SB_forward_line = 0171,
++  SB_char_syntax = 0172,
++  SB_buffer_substring = 0173,
++  SB_delete_region = 0174,
++  SB_narrow_to_region = 0175,
++  SB_widen = 0176,
++  SB_end_of_line = 0177,
++
++  SB_constant2 = 0201,
++  SB_goto = 0202,
++  SB_gotoifnil = 0203,
++  SB_gotoifnonnil = 0204,
++  SB_gotoifnilelsepop = 0205,
++  SB_gotoifnonnilelsepop = 0206,
++  SB_return = 0207,
++  SB_discard = 0210,
++  SB_dup = 0211,
++  SB_save_excursion = 0212,
++  SB_save_window_excursion = 0213,
++  SB_save_restriction = 0214,
++  SB_catch = 0215,
++  SB_unwind_protect = 0216,
++  SB_condition_case = 0217,
++  SB_temp_output_buffer_setup = 0220,
++  SB_temp_output_buffer_show = 0221,
++  SB_set_marker = 0223,
++  SB_match_beginning = 0224,
++  SB_match_end = 0225,
++  SB_upcase = 0226,
++  SB_downcase = 0227,
++  SB_stringeqlsign = 0230,
++  SB_stringlss = 0231,
++  SB_equal = 0232,
++  SB_nthcdr = 0233,
++  SB_elt = 0234,
++  SB_member = 0235,
++  SB_assq = 0236,
++  SB_nreverse = 0237,
++  SB_setcar = 0240,
++  SB_setcdr = 0241,
++  SB_car_safe = 0242,
++  SB_cdr_safe = 0243,
++  SB_nconc = 0244,
++  SB_quo = 0245,
++  SB_rem = 0246,
++  SB_numberp = 0247,
++  SB_integerp = 0250,
++
++  SB_listN = 0257,
++  SB_concatN = 0260,
++  SB_insertN = 0261,
++  SB_stack_set = 0262,
++  SB_stack_set2 = 0263,
++  SB_discardN = 0266,
++  SB_switch = 0267,
++  SB_constant = 0300
++};
++
++/* =========================================================================
++   Private Open-Addressing Cache Keyed by Pinned (const struct Lisp_String *)
++   ========================================================================= */
++
++struct regbc_cache_entry *regbc_table = NULL;
++size_t regbc_table_mask = 0;
++unsigned int regbc_table_shift = 64 - 10;
++uint64_t regbc_cache_epoch = 1;
++uint64_t regbc_switch_ht_bloom = 0;
++static size_t regbc_table_cap = 0;   /* Always power of two.  */
++static size_t regbc_table_count = 0; /* Occupied slots.  */
++static size_t regbc_table_used = 0;  /* Occupied + tombstones.  */
++
++static struct regbc_code *regbc_retired_list = NULL;
++
++/* Instrumentation counters.  */
++static uint64_t stat_compiled = 0;
++static uint64_t stat_rejected = 0;
++static uint64_t stat_fallbacks = 0;
++static uint64_t stat_invalidations = 0;
++static uint64_t stat_insns_stack = 0;
++static uint64_t stat_insns_reg = 0;
++static uint64_t stat_words_reg = 0;
++
++static inline size_t
++regbc_hash_idx (const struct Lisp_String *s, unsigned int shift)
++{
++  return (size_t) (((uintptr_t) s * 11400714819323198485ULL) >> shift);
++}
++
++static void
++regbc_code_free (struct regbc_code *rc)
++{
++  if (!rc)
++    return;
++  if (rc->switches)
++    {
++      for (uint16_t i = 0; i < rc->nswitches; i++)
++        free (rc->switches[i].slots);
++      free (rc->switches);
++    }
++  free (rc->call_ics);
++  free (rc->insns);
++  free (rc->byte_to_reg_pc);
++  free (rc);
++}
++
++static void
++regbc_retire_code (struct regbc_code *rc)
++{
++  if (!rc)
++    return;
++  if (!regbc_code_active_p (rc))
++    {
++      regbc_code_free (rc);
++      return;
++    }
++  rc->next_retired = regbc_retired_list;
++  regbc_retired_list = rc;
++}
++
++void
++regbc_sweep_retired (void)
++{
++  /* Invalidate per-callsite closure identity ICs on GC so recycled
++     PVEC_CLOSURE addresses cannot alias freed closures.  */
++  regbc_cache_epoch++;
++  struct regbc_code **pp = &regbc_retired_list;
++  while (*pp)
++    {
++      struct regbc_code *cur = *pp;
++      if (!regbc_code_active_p (cur))
++        {
++          *pp = cur->next_retired;
++          regbc_code_free (cur);
++        }
++      else
++        pp = &cur->next_retired;
++    }
++}
++
++static bool
++regbc_table_grow (size_t new_cap)
++{
++  struct regbc_cache_entry *nt
++    = calloc (new_cap, sizeof (struct regbc_cache_entry));
++  if (!nt)
++    return false;
++
++  unsigned int new_shift = 64;
++  for (size_t tmp = new_cap; tmp > 1; tmp >>= 1)
++    new_shift--;
++  size_t mask = new_cap - 1;
++  if (regbc_table)
++    {
++      for (size_t i = 0; i < regbc_table_cap; i++)
++        {
++          if (regbc_table[i].state == REGBC_SLOT_OCCUPIED)
++            {
++              size_t idx = regbc_hash_idx (regbc_table[i].key, new_shift);
++              while (nt[idx].state == REGBC_SLOT_OCCUPIED)
++                idx = (idx + 1) & mask;
++              nt[idx] = regbc_table[i];
++            }
++        }
++      free (regbc_table);
++    }
++
++  regbc_table = nt;
++  regbc_table_cap = new_cap;
++  regbc_table_mask = new_cap - 1;
++  regbc_table_shift = new_shift;
++  regbc_table_used = regbc_table_count;
++  return true;
++}
++
++static struct regbc_cache_entry *
++regbc_table_find_or_insert (const struct Lisp_String *key, bool create)
++{
++  if (!regbc_table)
++    {
++      if (!create)
++        return NULL;
++      if (!regbc_table_grow (1024))
++        return NULL;
++    }
++
++  if (create && (regbc_table_used + 1) * 2 >= regbc_table_cap)
++    {
++      size_t target = (regbc_table_count * 4 >= regbc_table_cap)
++                      ? regbc_table_cap * 2
++                      : regbc_table_cap;
++      if (!regbc_table_grow (target))
++        return NULL;
++    }
++
++  size_t mask = regbc_table_cap - 1;
++  size_t idx = regbc_hash_idx (key, regbc_table_shift);
++  size_t first_tombstone = (size_t) -1;
++
++  for (;;)
++    {
++      struct regbc_cache_entry *e = &regbc_table[idx];
++      if (e->state == REGBC_SLOT_EMPTY)
++        {
++          if (!create)
++            return NULL;
++          size_t dst = (first_tombstone != (size_t) -1) ? first_tombstone : idx;
++          e = &regbc_table[dst];
++          if (e->state == REGBC_SLOT_EMPTY)
++            regbc_table_used++;
++          memset (e, 0, sizeof *e);
++          e->key = key;
++          e->state = REGBC_SLOT_OCCUPIED;
++          regbc_table_count++;
++          return e;
++        }
++      if (e->state == REGBC_SLOT_OCCUPIED && e->key == key)
++        return e;
++      if (e->state == REGBC_SLOT_TOMBSTONE && first_tombstone == (size_t) -1)
++        first_tombstone = idx;
++      idx = (idx + 1) & mask;
++    }
++}
++
++void
++regbc_invalidate_string (const struct Lisp_String *s)
++{
++  if (!regbc_table || regbc_table_count == 0)
++    return;
++  struct regbc_cache_entry *e = regbc_table_find_or_insert (s, false);
++  if (!e)
++    return;
++  if (e->code)
++    {
++      regbc_retire_code (e->code);
++      e->code = NULL;
++    }
++  e->key = NULL;
++  e->state = REGBC_SLOT_TOMBSTONE;
++  regbc_table_count--;
++  regbc_cache_epoch++;
++  stat_invalidations++;
++}
++
++static void
++regbc_invalidate_switches_in_code (struct regbc_code *rc,
++                                   const struct Lisp_Hash_Table *h)
++{
++  if (!rc || !rc->switches)
++    return;
++  for (uint16_t i = 0; i < rc->nswitches; i++)
++    if (rc->switches[i].orig_ht == h)
++      rc->switches[i].valid = false;
++}
++
++void
++regbc_invalidate_hash_table (const struct Lisp_Hash_Table *h)
++{
++  if (regbc_table)
++    {
++      for (size_t i = 0; i < regbc_table_cap; i++)
++        if (regbc_table[i].state == REGBC_SLOT_OCCUPIED
++            && regbc_table[i].code)
++          regbc_invalidate_switches_in_code (regbc_table[i].code, h);
++    }
++  for (struct regbc_code *cur = regbc_retired_list; cur;
++       cur = cur->next_retired)
++    regbc_invalidate_switches_in_code (cur, h);
++}
++
++void
++regbc_reset_cache (void)
++{
++  if (regbc_table)
++    {
++      for (size_t i = 0; i < regbc_table_cap; i++)
++        {
++          if (regbc_table[i].state == REGBC_SLOT_OCCUPIED
++              && regbc_table[i].code)
++            regbc_retire_code (regbc_table[i].code);
++        }
++      free (regbc_table);
++      regbc_table = NULL;
++    }
++  regbc_table_cap = 0;
++  regbc_table_mask = 0;
++  regbc_table_count = 0;
++  regbc_table_used = 0;
++  regbc_switch_ht_bloom = 0;
++  regbc_cache_epoch++;
++  regbc_sweep_retired ();
++  stat_compiled = 0;
++  stat_rejected = 0;
++  stat_fallbacks = 0;
++  stat_invalidations = 0;
++  stat_insns_stack = 0;
++  stat_insns_reg = 0;
++  stat_words_reg = 0;
++}
++
++/* =========================================================================
++   Stack Bytecode Decoder, CFG Verifier & Stack-to-Register Lowering Compiler
++   ========================================================================= */
++
++struct decoded_op
++{
++  uint8_t op;
++  uint8_t len;        /* 1, 2, or 3 bytes.  */
++  uint16_t arg;       /* Immediate arg (const idx, offset, target pc, count). */
++  int16_t pop;
++  int16_t push;
++  bool has_const_idx;
++  bool is_branch;     /* Unconditional or conditional jump to `arg`.  */
++  bool is_uncond;     /* No fallthrough (Bgoto, Breturn).  */
++  bool is_handler;    /* Bpushconditioncase / Bpushcatch.  */
++  bool is_switch;
++};
++
++static inline uint16_t
++read_u16 (const unsigned char *data, uint32_t pos)
++{
++  return (uint16_t) ((uint16_t) data[pos] | ((uint16_t) data[pos + 1] << 8));
++}
++
++static bool
++decode_stack_op (const unsigned char *data, uint32_t len, uint32_t pc,
++                 struct decoded_op *d)
++{
++  if (pc >= len)
++    return false;
++  memset (d, 0, sizeof *d);
++  uint8_t op = data[pc];
++  d->op = op;
++  d->len = 1;
++
++  if (op >= SB_constant)
++    {
++      d->arg = (uint16_t) (op - SB_constant);
++      d->has_const_idx = true;
++      d->push = 1;
++      return true;
++    }
++
++  switch (op)
++    {
++    case SB_stack_ref:
++      return false; /* Invalid opcode 0.  */
++
++    case SB_stack_ref1: case SB_stack_ref2: case SB_stack_ref3:
++    case SB_stack_ref4: case SB_stack_ref5:
++      d->arg = op - SB_stack_ref;
++      d->push = 1;
++      return true;
++    case SB_stack_ref6:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1]; d->push = 1;
++      return true;
++    case SB_stack_ref7:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1); d->push = 1;
++      return true;
++
++    case SB_varref: case SB_varref + 1: case SB_varref + 2:
++    case SB_varref + 3: case SB_varref + 4: case SB_varref5:
++      d->arg = op - SB_varref; d->has_const_idx = true; d->push = 1;
++      return true;
++    case SB_varref6:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1]; d->has_const_idx = true; d->push = 1;
++      return true;
++    case SB_varref7:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->has_const_idx = true; d->push = 1;
++      return true;
++
++    case SB_varset: case SB_varset + 1: case SB_varset + 2:
++    case SB_varset + 3: case SB_varset + 4: case SB_varset5:
++      d->arg = op - SB_varset; d->has_const_idx = true; d->pop = 1;
++      return true;
++    case SB_varset6:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1]; d->has_const_idx = true; d->pop = 1;
++      return true;
++    case SB_varset7:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->has_const_idx = true; d->pop = 1;
++      return true;
++
++    case SB_varbind: case SB_varbind + 1: case SB_varbind + 2:
++    case SB_varbind + 3: case SB_varbind + 4: case SB_varbind5:
++      d->arg = op - SB_varbind; d->has_const_idx = true; d->pop = 1;
++      return true;
++    case SB_varbind6:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1]; d->has_const_idx = true; d->pop = 1;
++      return true;
++    case SB_varbind7:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->has_const_idx = true; d->pop = 1;
++      return true;
++
++    case SB_call: case SB_call + 1: case SB_call + 2:
++    case SB_call + 3: case SB_call + 4: case SB_call5:
++      d->arg = op - SB_call; d->pop = (int16_t) (d->arg + 1); d->push = 1;
++      return true;
++    case SB_call6:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1];
++      d->pop = (int16_t) (d->arg + 1); d->push = 1;
++      return true;
++    case SB_call7:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      if (d->arg > REGBC_MAX_REGS) return false;
++      d->pop = (int16_t) (d->arg + 1); d->push = 1;
++      return true;
++
++    case SB_unbind: case SB_unbind + 1: case SB_unbind + 2:
++    case SB_unbind + 3: case SB_unbind + 4: case SB_unbind5:
++      d->arg = op - SB_unbind;
++      return true;
++    case SB_unbind6:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1];
++      return true;
++    case SB_unbind7:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      return true;
++
++    case SB_pophandler:
++    case SB_save_excursion:
++    case SB_save_current_buffer:
++    case SB_save_current_buffer_OBSOLETE:
++    case SB_save_restriction:
++      return true;
++
++    case SB_pushconditioncase:
++    case SB_pushcatch:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->pop = 1; d->is_handler = true;
++      return true;
++
++    case SB_constant2:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->has_const_idx = true; d->push = 1;
++      return true;
++
++    case SB_goto:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->is_branch = true; d->is_uncond = true;
++      return true;
++
++    case SB_gotoifnil:
++    case SB_gotoifnonnil:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      d->pop = 1; d->is_branch = true;
++      return true;
++
++    case SB_gotoifnilelsepop:
++    case SB_gotoifnonnilelsepop:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1);
++      /* On taken: 0 net; on fallthrough: pop 1.  Need sp >= 1.  */
++      d->pop = 1; d->is_branch = true;
++      return true;
++
++    case SB_return:
++      d->pop = 1; d->is_uncond = true;
++      return true;
++
++    case SB_discard:
++    case SB_unwind_protect:
++      d->pop = 1;
++      return true;
++
++    case SB_dup:
++      d->pop = 1; d->push = 2;
++      return true;
++
++    case SB_stack_set:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1]; d->pop = 1;
++      return true;
++    case SB_stack_set2:
++      if (pc + 2 >= len) return false;
++      d->len = 3; d->arg = read_u16 (data, pc + 1); d->pop = 1;
++      return true;
++
++    case SB_discardN:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1];
++      {
++        uint8_t n = d->arg & 0x7fu;
++        bool preserve = (d->arg & 0x80u) != 0;
++        d->pop = (int16_t) (preserve ? (n + 1) : n);
++        d->push = preserve ? 1 : 0;
++      }
++      return true;
++
++    case SB_switch:
++      d->pop = 2; d->is_switch = true;
++      return true;
++
++    case SB_listN:
++    case SB_concatN:
++    case SB_insertN:
++      if (pc + 1 >= len) return false;
++      d->len = 2; d->arg = data[pc + 1];
++      d->pop = (int16_t) d->arg;
++      d->push = 1;
++      return true;
++
++    /* Nullary (pop 0, push 1).  */
++    case SB_point:
++    case SB_point_max:
++    case SB_point_min:
++    case SB_following_char:
++    case SB_preceding_char:
++    case SB_current_column:
++    case SB_eolp:
++    case SB_eobp:
++    case SB_bolp:
++    case SB_bobp:
++    case SB_current_buffer:
++    case SB_widen:
++    case SB_interactive_p:
++      d->push = 1;
++      return true;
++
++    /* Unary (pop 1, push 1).  */
++    case SB_symbolp:
++    case SB_consp:
++    case SB_stringp:
++    case SB_listp:
++    case SB_not:
++    case SB_car:
++    case SB_cdr:
++    case SB_list1:
++    case SB_length:
++    case SB_symbol_value:
++    case SB_symbol_function:
++    case SB_sub1:
++    case SB_add1:
++    case SB_negate:
++    case SB_goto_char:
++    case SB_insert:
++    case SB_char_after:
++    case SB_indent_to:
++    case SB_set_buffer:
++    case SB_forward_char:
++    case SB_forward_word:
++    case SB_forward_line:
++    case SB_char_syntax:
++    case SB_end_of_line:
++    case SB_save_window_excursion:
++    case SB_temp_output_buffer_setup:
++    case SB_match_beginning:
++    case SB_match_end:
++    case SB_upcase:
++    case SB_downcase:
++    case SB_nreverse:
++    case SB_car_safe:
++    case SB_cdr_safe:
++    case SB_numberp:
++    case SB_integerp:
++      d->pop = 1; d->push = 1;
++      return true;
++
++    /* Binary (pop 2, push 1).  */
++    case SB_nth:
++    case SB_eq:
++    case SB_memq:
++    case SB_cons:
++    case SB_list2:
++    case SB_aref:
++    case SB_set:
++    case SB_fset:
++    case SB_get:
++    case SB_concat2:
++    case SB_eqlsign:
++    case SB_gtr:
++    case SB_lss:
++    case SB_leq:
++    case SB_geq:
++    case SB_diff:
++    case SB_plus:
++    case SB_max:
++    case SB_min:
++    case SB_mult:
++    case SB_skip_chars_forward:
++    case SB_skip_chars_backward:
++    case SB_buffer_substring:
++    case SB_delete_region:
++    case SB_narrow_to_region:
++    case SB_catch:
++    case SB_temp_output_buffer_show:
++    case SB_stringeqlsign:
++    case SB_stringlss:
++    case SB_equal:
++    case SB_nthcdr:
++    case SB_elt:
++    case SB_member:
++    case SB_assq:
++    case SB_setcar:
++    case SB_setcdr:
++    case SB_nconc:
++    case SB_quo:
++    case SB_rem:
++      d->pop = 2; d->push = 1;
++      return true;
++
++    /* Ternary (pop 3, push 1).  */
++    case SB_list3:
++    case SB_aset:
++    case SB_substring:
++    case SB_concat3:
++    case SB_condition_case:
++    case SB_set_marker:
++      d->pop = 3; d->push = 1;
++      return true;
++
++    /* Quaternary (pop 4, push 1).  */
++    case SB_list4:
++    case SB_concat4:
++      d->pop = 4; d->push = 1;
++      return true;
++
++    default:
++      return false;
++    }
++}
++
++/* Virtual stack slot descriptor for compile-time operand forwarding.
++   Strict invariant maintained at all times during block lowering:
++     For every 0 <= j < sp:
++       if vstack[j].kind == VLOC_REG:
++         r = vstack[j].val <= j  AND  vstack[r] == { VLOC_REG, r }.
++   This makes top-down flushing (j = sp-1 down to 0) provably cycle-free.  */
++enum vloc_kind
++{
++  VLOC_REG = 0,
++  VLOC_CONST = 1
++};
++
++struct vloc
++{
++  uint8_t kind;
++  uint16_t val;
++};
++
++struct branch_fixup
++{
++  uint32_t insn_word_idx; /* Index in out[] to patch.  */
++  uint32_t target_byte_pc;
++  bool is_full_word;      /* true -> out[idx] = target_rpc; false -> patch Bx. */
++};
++
++struct regbc_emitter
++{
++  regbc_insn *out;
++  uint32_t len;
++  uint32_t cap;
++  uint32_t nops_reg;
++
++  struct branch_fixup *fixups;
++  uint32_t nfixups;
++  uint32_t cap_fixups;
++
++  /* Track immediately preceding destination-patchable instruction for
++     Bstack_set / BdiscardN(preserve) destination fusion (1- or 2-word)
++     and compare-and-branch fusion (1-word only).  */
++  int32_t last_pure_idx;   /* -1 if none / invalidated.  */
++  uint8_t last_pure_dst;   /* Destination register A of last_pure_idx.  */
++  uint8_t last_pure_op;    /* Opcode of last_pure_idx.  */
++  uint8_t last_pure_words; /* 1 or 2.  */
++
++  /* Pre-compiled eq switch tables collected during Pass 2.  */
++  struct pending_switch {
++    uint32_t insn_pc;
++    uint16_t const_idx;
++    Lisp_Object orig_table;
++    struct Lisp_Hash_Table *ht;
++  } *pending_switches;
++  uint16_t npending_switches;
++  uint16_t cap_pending_switches;
++
++  /* Number of monomorphic callsite IC slots allocated.  */
++  uint16_t ncall_ics;
++
++  bool oom;
++};
++
++static bool
++emit_word (struct regbc_emitter *em, regbc_insn w)
++{
++  if (em->len >= REGBC_MAX_INSNS)
++    {
++      em->oom = true;
++      return false;
++    }
++  if (em->len >= em->cap)
++    {
++      uint32_t ncap = em->cap ? em->cap * 2 : 64;
++      if (ncap > REGBC_MAX_INSNS)
++        ncap = REGBC_MAX_INSNS;
++      regbc_insn *p = realloc (em->out, ncap * sizeof (regbc_insn));
++      if (!p)
++        {
++          em->oom = true;
++          return false;
++        }
++      em->out = p;
++      em->cap = ncap;
++    }
++  em->out[em->len++] = w;
++  return true;
++}
++
++static bool
++emit_insn1 (struct regbc_emitter *em, regbc_insn w, bool pure_dest,
++            uint8_t dst)
++{
++  uint32_t idx = em->len;
++  if (!emit_word (em, w))
++    return false;
++  em->nops_reg++;
++  if (pure_dest)
++    {
++      em->last_pure_idx = (int32_t) idx;
++      em->last_pure_dst = dst;
++      em->last_pure_op = REGBC_OP (w);
++      em->last_pure_words = 1;
++    }
++  else
++    em->last_pure_idx = -1;
++  return true;
++}
++
++static bool
++emit_insn2 (struct regbc_emitter *em, regbc_insn w0, regbc_insn w1)
++{
++  if (!emit_word (em, w0) || !emit_word (em, w1))
++    return false;
++  em->nops_reg++;
++  em->last_pure_idx = -1;
++  return true;
++}
++
++static bool
++emit_insn2_dst (struct regbc_emitter *em, regbc_insn w0, regbc_insn w1,
++                uint8_t dst)
++{
++  uint32_t idx = em->len;
++  if (!emit_word (em, w0) || !emit_word (em, w1))
++    return false;
++  em->nops_reg++;
++  em->last_pure_idx = (int32_t) idx;
++  em->last_pure_dst = dst;
++  em->last_pure_op = REGBC_OP (w0);
++  em->last_pure_words = 2;
++  return true;
++}
++
++static bool
++add_fixup (struct regbc_emitter *em, uint32_t word_idx,
++           uint32_t target_byte_pc, bool is_full_word)
++{
++  if (em->nfixups >= em->cap_fixups)
++    {
++      uint32_t ncap = em->cap_fixups ? em->cap_fixups * 2 : 16;
++      struct branch_fixup *p
++        = realloc (em->fixups, ncap * sizeof (struct branch_fixup));
++      if (!p)
++        {
++          em->oom = true;
++          return false;
++        }
++      em->fixups = p;
++      em->cap_fixups = ncap;
++    }
++  em->fixups[em->nfixups++] = (struct branch_fixup) {
++    .insn_word_idx = word_idx,
++    .target_byte_pc = target_byte_pc,
++    .is_full_word = is_full_word
++  };
++  return true;
++}
++
++static bool
++materialize_vloc (struct regbc_emitter *em, struct vloc v, uint8_t temp_reg,
++                  uint8_t *out_reg)
++{
++  if (v.kind == VLOC_REG)
++    {
++      *out_reg = (uint8_t) v.val;
++      return true;
++    }
++  if (!emit_insn1 (em, REGBC_ENCODE_ABx (ROP_LOADK, temp_reg, v.val),
++                   false, 0))
++    return false;
++  *out_reg = temp_reg;
++  return true;
++}
++
++/* Flush vstack[lo .. hi-1] top-down into canonical R[lo .. hi-1].  */
++static bool
++flush_range (struct regbc_emitter *em, struct vloc *vstack, int lo, int hi)
++{
++  bool emitted = false;
++  for (int j = hi - 1; j >= lo; j--)
++    {
++      if (vstack[j].kind == VLOC_REG)
++        {
++          if (vstack[j].val != (uint16_t) j)
++            {
++              if (!emit_insn1 (em, REGBC_ENCODE_ABC (ROP_MOV, j,
++                                                     vstack[j].val, 0),
++                               false, 0))
++                return false;
++              vstack[j].val = (uint16_t) j;
++              emitted = true;
++            }
++        }
++      else /* VLOC_CONST */
++        {
++          if (!emit_insn1 (em, REGBC_ENCODE_ABx (ROP_LOADK, j,
++                                                 vstack[j].val),
++                           false, 0))
++            return false;
++          vstack[j].kind = VLOC_REG;
++          vstack[j].val = (uint16_t) j;
++          emitted = true;
++        }
++    }
++  if (emitted)
++    em->last_pure_idx = -1;
++  return true;
++}
++
++/* Check if any slot j in (target, limit) aliases VLOC_REG(target).  */
++static bool
++any_alias_of (const struct vloc *vstack, int target, int limit)
++{
++  for (int j = target + 1; j < limit; j++)
++    if (vstack[j].kind == VLOC_REG && vstack[j].val == (uint16_t) target)
++      return true;
++  return false;
++}
++
++/* Before overwriting R[target], materialize all slots j in (target, limit)
++   that currently alias R[target], iterating top-down.  */
++static bool
++evict_aliases_of (struct regbc_emitter *em, struct vloc *vstack,
++                  int target, int limit)
++{
++  for (int j = limit - 1; j > target; j--)
++    {
++      if (vstack[j].kind == VLOC_REG && vstack[j].val == (uint16_t) target)
++        {
++          if (!emit_insn1 (em, REGBC_ENCODE_ABC (ROP_MOV, j, target, 0),
++                           false, 0))
++            return false;
++          vstack[j].val = (uint16_t) j;
++        }
++    }
++  return true;
++}
++
++static bool
++try_fuse_cmp_branch (struct regbc_emitter *em, struct vloc *vstack,
++                     int sp_after, uint8_t branch_op, uint16_t target_byte_pc,
++                     bool branch_is_target)
++{
++  if (branch_is_target || em->last_pure_idx < 0
++      || em->last_pure_words != 1
++      || (uint32_t) em->last_pure_idx != em->len - 1
++      || em->last_pure_dst != (uint8_t) sp_after)
++    return false;
++
++  bool jump_if_true = (branch_op == SB_gotoifnonnil);
++  regbc_insn prev = em->out[em->last_pure_idx];
++  uint8_t pop = REGBC_OP (prev);
++  uint8_t b = REGBC_B (prev);
++  uint8_t c = REGBC_C (prev);
++
++  /* ROP_NOT + JFALSE/JTRUE -> single inverted JTRUE/JFALSE!  */
++  if (pop == ROP_NOT)
++    {
++      em->len--;
++      em->nops_reg--;
++      em->last_pure_idx = -1;
++      if (!flush_range (em, vstack, 0, sp_after))
++        return false;
++      uint8_t rop = jump_if_true ? ROP_JFALSE : ROP_JTRUE;
++      uint32_t widx = em->len;
++      if (!emit_insn1 (em, REGBC_ENCODE_ABx (rop, b, 0), false, 0))
++        return false;
++      return add_fixup (em, widx, target_byte_pc, false);
++    }
++
++  uint8_t fused_op = 0;
++  switch (pop)
++    {
++    case ROP_EQ:        fused_op = jump_if_true ? ROP_JEQ_EQ     : ROP_JNEQ_EQ;     break;
++    case ROP_EQ_K:      fused_op = jump_if_true ? ROP_JEQ_EQ_K   : ROP_JNEQ_EQ_K;   break;
++    case ROP_EQLSIGN:   fused_op = jump_if_true ? ROP_JEQ_NUM    : ROP_JNE_NUM;     break;
++    case ROP_EQLSIGN_K: fused_op = jump_if_true ? ROP_JEQ_NUM_K  : ROP_JNE_NUM_K;   break;
++    case ROP_LSS:       fused_op = jump_if_true ? ROP_JLSS_NUM   : ROP_JNLSS_NUM;   break;
++    case ROP_LSS_K:     fused_op = jump_if_true ? ROP_JLSS_NUM_K : ROP_JNLSS_NUM_K; break;
++    case ROP_LEQ:       fused_op = jump_if_true ? ROP_JLE_NUM    : ROP_JNLE_NUM;    break;
++    case ROP_LEQ_K:     fused_op = jump_if_true ? ROP_JLE_NUM_K  : ROP_JNLE_NUM_K;  break;
++    case ROP_GTR:       fused_op = jump_if_true ? ROP_JGTR_NUM   : ROP_JNGTR_NUM;   break;
++    case ROP_GTR_K:     fused_op = jump_if_true ? ROP_JGTR_NUM_K : ROP_JNGTR_NUM_K; break;
++    case ROP_GEQ:       fused_op = jump_if_true ? ROP_JGE_NUM    : ROP_JNGE_NUM;    break;
++    case ROP_GEQ_K:     fused_op = jump_if_true ? ROP_JGE_NUM_K  : ROP_JNGE_NUM_K;  break;
++    default:
++      return false;
++    }
++
++  /* Rewind the comparison instruction, flush lower slots (which cannot
++     clobber b or c by our vstack invariant), and emit 2-word fused branch.  */
++  em->len--;
++  em->nops_reg--;
++  em->last_pure_idx = -1;
++  if (!flush_range (em, vstack, 0, sp_after))
++    return false;
++  uint32_t target_word_idx = em->len + 1;
++  if (!emit_insn2 (em, REGBC_ENCODE_ABC (fused_op, 0, b, c), 0))
++    return false;
++  return add_fixup (em, target_word_idx, target_byte_pc, true);
++}
++
++static uint8_t
++unary_stack_to_reg_op (uint8_t op)
++{
++  switch (op)
++    {
++    case SB_car:             return ROP_CAR;
++    case SB_cdr:             return ROP_CDR;
++    case SB_car_safe:        return ROP_CAR_SAFE;
++    case SB_cdr_safe:        return ROP_CDR_SAFE;
++    case SB_not:             return ROP_NOT;
++    case SB_symbolp:         return ROP_SYMBOLP;
++    case SB_consp:           return ROP_CONSP;
++    case SB_stringp:         return ROP_STRINGP;
++    case SB_listp:           return ROP_LISTP;
++    case SB_numberp:         return ROP_NUMBERP;
++    case SB_integerp:        return ROP_INTEGERP;
++    case SB_add1:            return ROP_ADD1;
++    case SB_sub1:            return ROP_SUB1;
++    case SB_negate:          return ROP_NEGATE;
++    case SB_length:          return ROP_LENGTH;
++    case SB_nreverse:        return ROP_NREVERSE;
++    case SB_list1:           return ROP_LIST1;
++    case SB_symbol_value:    return ROP_SYMBOL_VALUE;
++    case SB_symbol_function: return ROP_SYMBOL_FUNCTION;
++    case SB_goto_char:       return ROP_GOTO_CHAR;
++    case SB_insert:          return ROP_INSERT1;
++    case SB_char_after:      return ROP_CHAR_AFTER;
++    case SB_indent_to:       return ROP_INDENT_TO;
++    case SB_set_buffer:      return ROP_SET_BUFFER;
++    case SB_forward_char:    return ROP_FORWARD_CHAR;
++    case SB_forward_word:    return ROP_FORWARD_WORD;
++    case SB_forward_line:    return ROP_FORWARD_LINE;
++    case SB_char_syntax:     return ROP_CHAR_SYNTAX;
++    case SB_end_of_line:     return ROP_END_OF_LINE;
++    case SB_match_beginning: return ROP_MATCH_BEGINNING;
++    case SB_match_end:       return ROP_MATCH_END;
++    case SB_upcase:          return ROP_UPCASE;
++    case SB_downcase:        return ROP_DOWNCASE;
++    case SB_save_window_excursion:   return ROP_SAVE_WINDOW_EXCURSION;
++    case SB_temp_output_buffer_setup:return ROP_TEMP_OUT_SETUP;
++    default:                 return ROP_NOP;
++    }
++}
++
++static uint8_t
++nullary_stack_to_reg_op (uint8_t op)
++{
++  switch (op)
++    {
++    case SB_point:          return ROP_POINT;
++    case SB_point_max:      return ROP_POINT_MAX;
++    case SB_point_min:      return ROP_POINT_MIN;
++    case SB_following_char: return ROP_FOLLOWING_CHAR;
++    case SB_preceding_char: return ROP_PRECEDING_CHAR;
++    case SB_current_column: return ROP_CURRENT_COLUMN;
++    case SB_eolp:           return ROP_EOLP;
++    case SB_eobp:           return ROP_EOBP;
++    case SB_bolp:           return ROP_BOLP;
++    case SB_bobp:           return ROP_BOBP;
++    case SB_current_buffer: return ROP_CURRENT_BUFFER;
++    case SB_widen:          return ROP_WIDEN;
++    case SB_interactive_p:  return ROP_INTERACTIVE_P;
++    default:                return ROP_NOP;
++    }
++}
++
++static uint8_t
++binary_stack_to_reg_op (uint8_t op, uint8_t *k_op_out)
++{
++  *k_op_out = ROP_NOP;
++  switch (op)
++    {
++    case SB_eq:                 *k_op_out = ROP_EQ_K;      return ROP_EQ;
++    case SB_equal:                                         return ROP_EQUAL;
++    case SB_memq:                                          return ROP_MEMQ;
++    case SB_member:                                        return ROP_MEMBER;
++    case SB_assq:                                          return ROP_ASSQ;
++    case SB_cons:                                          return ROP_CONS;
++    case SB_list2:                                         return ROP_LIST2;
++    case SB_nth:                                           return ROP_NTH;
++    case SB_elt:                                           return ROP_ELT;
++    case SB_nthcdr:                                        return ROP_NTHCDR;
++    case SB_nconc:                                         return ROP_NCONC;
++    case SB_aref:               *k_op_out = ROP_AREF_K;    return ROP_AREF;
++    case SB_setcar:                                        return ROP_SETCAR;
++    case SB_setcdr:                                        return ROP_SETCDR;
++    case SB_set:                                           return ROP_SET;
++    case SB_fset:                                          return ROP_FSET;
++    case SB_get:                                           return ROP_GET;
++    case SB_eqlsign:            *k_op_out = ROP_EQLSIGN_K; return ROP_EQLSIGN;
++    case SB_gtr:                *k_op_out = ROP_GTR_K;     return ROP_GTR;
++    case SB_lss:                *k_op_out = ROP_LSS_K;     return ROP_LSS;
++    case SB_leq:                *k_op_out = ROP_LEQ_K;     return ROP_LEQ;
++    case SB_geq:                *k_op_out = ROP_GEQ_K;     return ROP_GEQ;
++    case SB_plus:               *k_op_out = ROP_PLUS_K;    return ROP_PLUS;
++    case SB_diff:               *k_op_out = ROP_DIFF_K;    return ROP_DIFF;
++    case SB_mult:               *k_op_out = ROP_MULT_K;    return ROP_MULT;
++    case SB_quo:                                           return ROP_QUO;
++    case SB_rem:                                           return ROP_REM;
++    case SB_max:                                           return ROP_MAX;
++    case SB_min:                                           return ROP_MIN;
++    case SB_stringeqlsign:                                 return ROP_STRING_EQL;
++    case SB_stringlss:                                     return ROP_STRING_LSS;
++    case SB_concat2:                                       return ROP_CONCAT2;
++    case SB_skip_chars_forward:                            return ROP_SKIP_CHARS_FWD;
++    case SB_skip_chars_backward:                           return ROP_SKIP_CHARS_BWD;
++    case SB_buffer_substring:                              return ROP_BUFFER_SUBSTRING;
++    case SB_delete_region:                                 return ROP_DELETE_REGION;
++    case SB_narrow_to_region:                              return ROP_NARROW_TO_REGION;
++    case SB_catch:                                         return ROP_CATCH_OLD;
++    case SB_temp_output_buffer_show:                       return ROP_TEMP_OUT_SHOW;
++    default:                                               return ROP_NOP;
++    }
++}
++
++/* Compile and verify stack bytecode BYTESTR/VECTOR into a regbc_code.
++   Returns NULL on any verification failure or unsupported size.  */
++static struct regbc_code *
++regbc_compile (Lisp_Object fun, Lisp_Object bytestr, uint16_t init_sp)
++{
++  Lisp_Object vector = AREF (fun, CLOSURE_CONSTANTS);
++  Lisp_Object maxdepth_obj = AREF (fun, CLOSURE_STACK_DEPTH);
++  if (!VECTORP (vector) || !FIXNATP (maxdepth_obj))
++    return NULL;
++
++  ptrdiff_t byte_len_s = SCHARS (bytestr);
++  ptrdiff_t const_len_s = ASIZE (vector);
++  EMACS_INT max_stack_s = XFIXNAT (maxdepth_obj);
++
++  if (byte_len_s <= 0 || byte_len_s > REGBC_MAX_INSNS
++      || const_len_s > REGBC_MAX_CONSTS
++      || max_stack_s <= 0 || max_stack_s > REGBC_MAX_REGS
++      || (EMACS_INT) init_sp > max_stack_s)
++    return NULL;
++
++  uint32_t byte_len = (uint32_t) byte_len_s;
++  uint32_t const_len = (uint32_t) const_len_s;
++  int max_stack = (int) max_stack_s;
++  const unsigned char *data = SDATA (bytestr);
++  Lisp_Object *vectorp = XVECTOR (vector)->contents;
++
++  /* ---------------- Phase 1: CFG & Stack-Height Verifier ---------------- */
++  int16_t *entry_sp = malloc (byte_len * sizeof (int16_t));
++  uint8_t *is_target = calloc (byte_len, sizeof (uint8_t));
++  uint8_t *is_switch_target = calloc (byte_len, sizeof (uint8_t));
++  uint8_t *insn_len = calloc (byte_len, sizeof (uint8_t));
++  uint32_t *worklist = malloc (byte_len * sizeof (uint32_t));
++  uint32_t *byte_to_reg = malloc (byte_len * sizeof (uint32_t));
++  int32_t *last_const_at = malloc (byte_len * sizeof (int32_t));
++
++  if (!entry_sp || !is_target || !is_switch_target || !insn_len
++      || !worklist || !byte_to_reg || !last_const_at)
++    {
++      free (entry_sp); free (is_target); free (is_switch_target);
++      free (insn_len); free (worklist); free (byte_to_reg);
++      free (last_const_at);
++      return NULL;
++    }
++
++  for (uint32_t i = 0; i < byte_len; i++)
++    {
++      entry_sp[i] = -1;
++      byte_to_reg[i] = REGBC_INVALID_PC;
++      last_const_at[i] = -1;
++    }
++
++  uint32_t wl_head = 0, wl_tail = 0;
++  entry_sp[0] = (int16_t) init_sp;
++  is_target[0] = 1;
++  worklist[wl_tail++] = 0;
++
++  uint32_t min_const_len = 0;
++  uint32_t nops_stack = 0;
++  int peak_sp = init_sp;
++  bool has_switch = false;
++  bool ok = true;
++
++  /* Helper macro to enqueue a CFG edge target with expected stack depth.  */
++#define ENQUEUE_EDGE(target_pc, sp_val, mark_target, mark_sw)           \
++  do {                                                                  \
++    uint32_t _tpc = (target_pc);                                        \
++    int _tsp = (sp_val);                                                \
++    if (_tpc >= byte_len || _tsp < 0 || _tsp > max_stack)               \
++      { ok = false; break; }                                            \
++    if (mark_target) is_target[_tpc] = 1;                               \
++    if (mark_sw) is_switch_target[_tpc] = 1;                            \
++    if (entry_sp[_tpc] < 0)                                             \
++      {                                                                 \
++        entry_sp[_tpc] = (int16_t) _tsp;                                \
++        worklist[wl_tail++] = _tpc;                                     \
++      }                                                                 \
++    else if (entry_sp[_tpc] != (int16_t) _tsp)                          \
++      { ok = false; break; }                                            \
++  } while (0)
++
++  while (ok && wl_head < wl_tail)
++    {
++      uint32_t pc = worklist[wl_head++];
++      int sp = entry_sp[pc];
++      if (sp > peak_sp)
++        peak_sp = sp;
++
++      struct decoded_op d;
++      if (!decode_stack_op (data, byte_len, pc, &d))
++        { ok = false; break; }
++
++      /* Ensure no multi-byte instruction overlaps another visited start.  */
++      if (insn_len[pc] != 0)
++        continue;
++      insn_len[pc] = d.len;
++      nops_stack++;
++
++      if (d.has_const_idx)
++        {
++          if (d.arg >= const_len)
++            { ok = false; break; }
++          if ((uint32_t) d.arg + 1 > min_const_len)
++            min_const_len = (uint32_t) d.arg + 1;
++        }
++
++      /* Stack underflow & relative-offset bounds checks.  */
++      if (sp < d.pop)
++        { ok = false; break; }
++
++      if (d.op >= SB_stack_ref1 && d.op <= SB_stack_ref7)
++        {
++          if ((int) d.arg >= sp)
++            { ok = false; break; }
++        }
++      else if (d.op == SB_stack_set || d.op == SB_stack_set2)
++        {
++          if ((int) d.arg >= sp)
++            { ok = false; break; }
++        }
++
++      int next_sp = sp - d.pop + d.push;
++      if (next_sp < 0 || next_sp > max_stack)
++        { ok = false; break; }
++      if (next_sp > peak_sp)
++        peak_sp = next_sp;
++
++      uint32_t next_pc = pc + d.len;
++
++      /* Record preceding constant index for Bswitch jump-table discovery.  */
++      if ((d.op >= SB_constant || d.op == SB_constant2) && next_pc < byte_len)
++        last_const_at[next_pc] = (int32_t) d.arg;
++
++      if (d.is_branch)
++        {
++          int taken_sp = (d.op == SB_gotoifnilelsepop
++                          || d.op == SB_gotoifnonnilelsepop)
++                         ? sp : next_sp;
++          ENQUEUE_EDGE (d.arg, taken_sp, true, false);
++          if (!ok) break;
++          if (!d.is_uncond)
++            ENQUEUE_EDGE (next_pc, next_sp, false, false);
++        }
++      else if (d.is_handler)
++        {
++          /* Handler resumes with sp_after saved slots + c->val pushed.  */
++          ENQUEUE_EDGE (d.arg, next_sp + 1, true, false);
++          if (!ok) break;
++          if (next_sp + 1 > peak_sp)
++            peak_sp = next_sp + 1;
++          ENQUEUE_EDGE (next_pc, next_sp, false, false);
++        }
++      else if (d.is_switch)
++        {
++          has_switch = true;
++          int32_t tbl_idx = last_const_at[pc];
++          if (tbl_idx < 0 || (uint32_t) tbl_idx >= const_len
++              || !HASH_TABLE_P (vectorp[tbl_idx]))
++            { ok = false; break; }
++          struct Lisp_Hash_Table *h = XHASH_TABLE (vectorp[tbl_idx]);
++          for (ptrdiff_t hi = 0; hi < h->count; hi++)
++            {
++              Lisp_Object dst_obj = HASH_VALUE (h, hi);
++              if (!FIXNATP (dst_obj))
++                { ok = false; break; }
++              EMACS_INT dst_pc = XFIXNAT (dst_obj);
++              if (dst_pc < 0 || dst_pc >= (EMACS_INT) byte_len)
++                { ok = false; break; }
++              ENQUEUE_EDGE ((uint32_t) dst_pc, next_sp, true, true);
++              if (!ok) break;
++            }
++          if (!ok) break;
++          ENQUEUE_EDGE (next_pc, next_sp, false, false);
++        }
++      else if (!d.is_uncond)
++        {
++          ENQUEUE_EDGE (next_pc, next_sp, false, false);
++        }
++    }
++#undef ENQUEUE_EDGE
++
++  /* Verify no jump targeted the interior of a multi-byte instruction.  */
++  if (ok)
++    {
++      for (uint32_t pc = 0; pc < byte_len; )
++        {
++          if (insn_len[pc] == 0)
++            { pc++; continue; }
++          for (uint32_t k = 1; k < insn_len[pc]; k++)
++            {
++              if (pc + k >= byte_len || entry_sp[pc + k] >= 0)
++                { ok = false; break; }
++            }
++          if (!ok) break;
++          pc += insn_len[pc];
++        }
++    }
++
++  if (!ok)
++    {
++      free (entry_sp); free (is_target); free (is_switch_target);
++      free (insn_len); free (worklist); free (byte_to_reg);
++      free (last_const_at);
++      return NULL;
++    }
++
++  /* ---------------- Phase 2: Stack -> Register Lowering ---------------- */
++  struct regbc_emitter em;
++  memset (&em, 0, sizeof em);
++  em.last_pure_idx = -1;
++
++  struct vloc vstack[REGBC_MAX_REGS + 1];
++  int sp = 0;
++
++  for (uint32_t pc = 0; pc < byte_len; )
++    {
++      if (entry_sp[pc] < 0)
++        {
++          pc++;
++          continue;
++        }
++
++      if (is_target[pc])
++        {
++          sp = entry_sp[pc];
++          for (int i = 0; i < sp; i++)
++            {
++              vstack[i].kind = VLOC_REG;
++              vstack[i].val = (uint16_t) i;
++            }
++          em.last_pure_idx = -1;
++        }
++
++      byte_to_reg[pc] = em.len;
++
++      struct decoded_op d;
++      decode_stack_op (data, byte_len, pc, &d);
++      uint32_t next_pc = pc + d.len;
++      uint8_t op = d.op;
++
++      if (op >= SB_constant || op == SB_constant2)
++        {
++          vstack[sp].kind = VLOC_CONST;
++          vstack[sp].val = d.arg;
++          sp++;
++          /* Pushing a constant does not touch last_pure_idx unless needed;
++             clear it so a following stack-set won't patch an unrelated op.  */
++          em.last_pure_idx = -1;
++        }
++      else if (op >= SB_stack_ref1 && op <= SB_stack_ref7)
++        {
++          int src_slot = sp - 1 - (int) d.arg;
++          vstack[sp] = vstack[src_slot];
++          sp++;
++          em.last_pure_idx = -1;
++        }
++      else if (op == SB_dup)
++        {
++          vstack[sp] = vstack[sp - 1];
++          sp++;
++          em.last_pure_idx = -1;
++        }
++      else if (op == SB_discard)
++        {
++          sp--;
++          em.last_pure_idx = -1;
++        }
++      else if (op == SB_discardN)
++        {
++          uint8_t n = d.arg & 0x7fu;
++          bool preserve = (d.arg & 0x80u) != 0;
++          if (!preserve)
++            {
++              sp -= n;
++              em.last_pure_idx = -1;
++            }
++          else if (n == 0)
++            {
++              /* Preserve TOS and discard 0 = no-op.  */
++              em.last_pure_idx = -1;
++            }
++          else
++            {
++              int target = sp - 1 - (int) n;
++              struct vloc src = vstack[sp - 1];
++              /* All slots above target are discarded -> no live aliases!  */
++              if (!is_target[pc] && em.last_pure_idx >= 0
++                  && (uint32_t) em.last_pure_idx + em.last_pure_words == em.len
++                  && em.last_pure_dst == (uint8_t) (sp - 1)
++                  && src.kind == VLOC_REG && src.val == (uint16_t) (sp - 1))
++                {
++                  em.out[em.last_pure_idx]
++                    = REGBC_PATCH_A (em.out[em.last_pure_idx], target);
++                  em.last_pure_dst = (uint8_t) target;
++                }
++              else if (src.kind == VLOC_CONST)
++                {
++                  emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_LOADK, target,
++                                                     src.val),
++                              true, (uint8_t) target);
++                }
++              else if (src.val != (uint16_t) target)
++                {
++                  emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_MOV, target,
++                                                     src.val, 0),
++                              false, 0);
++                }
++              else
++                em.last_pure_idx = -1;
++
++              sp = target + 1;
++              vstack[target].kind = VLOC_REG;
++              vstack[target].val = (uint16_t) target;
++            }
++        }
++      else if (op == SB_stack_set || op == SB_stack_set2)
++        {
++          if (d.arg == 0)
++            {
++              /* stack-set 0 == discard.  */
++              sp--;
++              em.last_pure_idx = -1;
++            }
++          else
++            {
++              int target = sp - 1 - (int) d.arg;
++              int new_sp = sp - 1;
++              struct vloc src = vstack[sp - 1];
++
++              /* Can we fuse by patching the immediately preceding op's dest? */
++              if (!is_target[pc] && em.last_pure_idx >= 0
++                  && (uint32_t) em.last_pure_idx + em.last_pure_words == em.len
++                  && em.last_pure_dst == (uint8_t) (sp - 1)
++                  && src.kind == VLOC_REG && src.val == (uint16_t) (sp - 1)
++                  && !any_alias_of (vstack, target, new_sp))
++                {
++                  em.out[em.last_pure_idx]
++                    = REGBC_PATCH_A (em.out[em.last_pure_idx], target);
++                  em.last_pure_idx = -1;
++                }
++              else
++                {
++                  evict_aliases_of (&em, vstack, target, new_sp);
++                  if (src.kind == VLOC_CONST)
++                    emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_LOADK, target,
++                                                       src.val),
++                                false, 0);
++                  else if (src.val != (uint16_t) target)
++                    emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_MOV, target,
++                                                       src.val, 0),
++                                false, 0);
++                  else
++                    em.last_pure_idx = -1;
++                }
++
++              sp = new_sp;
++              vstack[target].kind = VLOC_REG;
++              vstack[target].val = (uint16_t) target;
++            }
++        }
++      else if (op >= SB_varref && op <= SB_varref7)
++        {
++          emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_VARREF, sp, d.arg),
++                      true, (uint8_t) sp);
++          vstack[sp].kind = VLOC_REG;
++          vstack[sp].val = (uint16_t) sp;
++          sp++;
++        }
++      else if (op >= SB_varset && op <= SB_varset7)
++        {
++          uint8_t val_reg = 0;
++          materialize_vloc (&em, vstack[sp - 1], (uint8_t) (sp - 1), &val_reg);
++          emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_VARSET, val_reg, d.arg),
++                      false, 0);
++          sp--;
++        }
++      else if (op >= SB_varbind && op <= SB_varbind7)
++        {
++          uint8_t val_reg = 0;
++          materialize_vloc (&em, vstack[sp - 1], (uint8_t) (sp - 1), &val_reg);
++          emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_VARBIND, val_reg, d.arg),
++                      false, 0);
++          sp--;
++        }
++      else if (op >= SB_unbind && op <= SB_unbind7)
++        {
++          emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_UNBIND, 0, d.arg), false, 0);
++        }
++      else if (op >= SB_call && op <= SB_call7)
++        {
++          int base = sp - 1 - (int) d.arg;
++          if (d.arg <= 255)
++            {
++              /* Flush caller locals 0..base-1 first so any evicted aliases
++                 in vstack[base..sp-1] settle before checking contiguous args. */
++              flush_range (&em, vstack, 0, base);
++
++              uint8_t args_base;
++              if (d.arg == 0)
++                args_base = (uint8_t) base;
++              else
++                {
++                  bool contig = (vstack[base + 1].kind == VLOC_REG);
++                  uint16_t r0 = vstack[base + 1].val;
++                  for (uint32_t m = 1; contig && m < d.arg; m++)
++                    if (vstack[base + 1 + m].kind != VLOC_REG
++                        || vstack[base + 1 + m].val != r0 + m)
++                      contig = false;
++                  if (contig && r0 + d.arg <= 255)
++                    args_base = (uint8_t) r0;
++                  else
++                    {
++                      flush_range (&em, vstack, base + 1, sp);
++                      args_base = (uint8_t) (base + 1);
++                    }
++                }
++
++              uint16_t ic_idx = (em.ncall_ics < 0xffffu)
++                                ? em.ncall_ics++ : 0xffffu;
++
++              if (vstack[base].kind == VLOC_CONST)
++                {
++                  uint16_t kidx = vstack[base].val;
++                  regbc_insn w0
++                    = REGBC_ENCODE_ABC (ROP_CALL_K, base, args_base, d.arg);
++                  regbc_insn w1
++                    = (uint32_t) kidx | ((uint32_t) ic_idx << 16);
++                  emit_insn2_dst (&em, w0, w1, (uint8_t) base);
++                }
++              else
++                {
++                  uint8_t fun_reg = (uint8_t) vstack[base].val;
++                  regbc_insn w0
++                    = REGBC_ENCODE_ABC (ROP_CALL, base, fun_reg, d.arg);
++                  regbc_insn w1
++                    = (uint32_t) args_base | ((uint32_t) ic_idx << 16);
++                  emit_insn2_dst (&em, w0, w1, (uint8_t) base);
++                }
++            }
++          else
++            {
++              flush_range (&em, vstack, 0, sp);
++              emit_insn2 (&em, REGBC_ENCODE_ABC (ROP_CALL_WIDE, base, 0, 0),
++                          (regbc_insn) d.arg);
++            }
++          sp = base + 1;
++          vstack[base].kind = VLOC_REG;
++          vstack[base].val = (uint16_t) base;
++        }
++      else if (op == SB_return)
++        {
++          uint8_t ret_reg = 0;
++          materialize_vloc (&em, vstack[sp - 1], (uint8_t) (sp - 1), &ret_reg);
++          emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_RETURN, ret_reg, 0, 0),
++                      false, 0);
++          sp--;
++        }
++      else if (op == SB_goto)
++        {
++          flush_range (&em, vstack, 0, sp);
++          uint32_t widx = em.len;
++          emit_insn1 (&em, REGBC_ENCODE_ABx (ROP_JMP, 0, 0), false, 0);
++          add_fixup (&em, widx, d.arg, false);
++        }
++      else if (op == SB_gotoifnil || op == SB_gotoifnonnil)
++        {
++          int sp_after = sp - 1;
++          if (!try_fuse_cmp_branch (&em, vstack, sp_after, op, d.arg,
++                                    is_target[pc] != 0))
++            {
++              struct vloc cond = vstack[sp_after];
++              flush_range (&em, vstack, 0, sp_after);
++              uint8_t cond_reg = 0;
++              materialize_vloc (&em, cond, (uint8_t) sp_after, &cond_reg);
++              uint8_t rop = (op == SB_gotoifnil) ? ROP_JFALSE : ROP_JTRUE;
++              uint32_t widx = em.len;
++              emit_insn1 (&em, REGBC_ENCODE_ABx (rop, cond_reg, 0), false, 0);
++              add_fixup (&em, widx, d.arg, false);
++            }
++          sp = sp_after;
++        }
++      else if (op == SB_gotoifnilelsepop || op == SB_gotoifnonnilelsepop)
++        {
++          /* Must materialize top too because taken path keeps it at R[sp-1]. */
++          flush_range (&em, vstack, 0, sp);
++          uint8_t cond_reg = (uint8_t) (sp - 1);
++          uint8_t rop = (op == SB_gotoifnilelsepop) ? ROP_JFALSE : ROP_JTRUE;
++          uint32_t widx = em.len;
++          emit_insn1 (&em, REGBC_ENCODE_ABx (rop, cond_reg, 0), false, 0);
++          add_fixup (&em, widx, d.arg, false);
++          /* Fallthrough pops top.  */
++          sp--;
++        }
++      else if (op == SB_pushconditioncase || op == SB_pushcatch)
++        {
++          int sp_after = sp - 1;
++          struct vloc cond = vstack[sp_after];
++          flush_range (&em, vstack, 0, sp_after);
++          uint8_t cond_reg = 0;
++          materialize_vloc (&em, cond, (uint8_t) sp_after, &cond_reg);
++          uint8_t rop = (op == SB_pushconditioncase)
++                        ? ROP_PUSH_CONDCASE : ROP_PUSH_CATCH;
++          uint32_t target_widx = em.len + 1;
++          emit_insn2 (&em, REGBC_ENCODE_ABC (rop, sp_after, cond_reg, 0), 0);
++          add_fixup (&em, target_widx, d.arg, true);
++          sp = sp_after;
++        }
++      else if (op == SB_pophandler)
++        emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_POP_HANDLER, 0, 0, 0), false, 0);
++      else if (op == SB_unwind_protect)
++        {
++          uint8_t hreg = 0;
++          materialize_vloc (&em, vstack[sp - 1], (uint8_t) (sp - 1), &hreg);
++          emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_UNWIND_PROTECT, 0, hreg, 0),
++                      false, 0);
++          sp--;
++        }
++      else if (op == SB_save_excursion)
++        emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_SAVE_EXCURSION, 0, 0, 0),
++                    false, 0);
++      else if (op == SB_save_current_buffer
++               || op == SB_save_current_buffer_OBSOLETE)
++        emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_SAVE_CURRENT_BUFFER, 0, 0, 0),
++                    false, 0);
++      else if (op == SB_save_restriction)
++        emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_SAVE_RESTRICTION, 0, 0, 0),
++                    false, 0);
++      else if (op == SB_switch)
++        {
++          int sp_after = sp - 2;
++          struct vloc key_v = vstack[sp_after];
++          struct vloc tbl_v = vstack[sp_after + 1];
++          flush_range (&em, vstack, 0, sp_after);
++          uint8_t key_reg = 0;
++          materialize_vloc (&em, key_v, (uint8_t) sp_after, &key_reg);
++          bool emitted_fast_sw = false;
++          if (tbl_v.kind == VLOC_CONST && tbl_v.val < const_len
++              && em.npending_switches < 255)
++            {
++              Lisp_Object tbl = vectorp[tbl_v.val];
++              if (HASH_TABLE_P (tbl))
++                {
++                  struct Lisp_Hash_Table *h = XHASH_TABLE (tbl);
++                  if (!h->test->cmpfn && h->count >= 1 && h->count <= 128)
++                    {
++                      if (em.npending_switches >= em.cap_pending_switches)
++                        {
++                          uint16_t ncap = em.cap_pending_switches
++                                          ? em.cap_pending_switches * 2 : 4;
++                          struct pending_switch *p
++                            = realloc (em.pending_switches,
++                                       ncap * sizeof *p);
++                          if (p)
++                            {
++                              em.pending_switches = p;
++                              em.cap_pending_switches = ncap;
++                            }
++                          else
++                            em.oom = true;
++                        }
++                      if (!em.oom)
++                        {
++                          uint8_t sw_idx = (uint8_t) em.npending_switches++;
++                          em.pending_switches[sw_idx] = (struct pending_switch) {
++                            .insn_pc = em.len,
++                            .const_idx = tbl_v.val,
++                            .orig_table = tbl,
++                            .ht = h
++                          };
++                          emit_insn1 (&em,
++                                      REGBC_ENCODE_ABC (ROP_SWITCH_FAST,
++                                                        sw_idx, key_reg, 0),
++                                      false, 0);
++                          emitted_fast_sw = true;
++                        }
++                    }
++                }
++            }
++          if (emitted_fast_sw)
++            ;
++          else if (tbl_v.kind == VLOC_CONST && tbl_v.val <= 255)
++            emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_SWITCH_K, 0, key_reg,
++                                               (uint8_t) tbl_v.val),
++                        false, 0);
++          else
++            {
++              uint8_t tbl_reg = 0;
++              materialize_vloc (&em, tbl_v, (uint8_t) (sp_after + 1), &tbl_reg);
++              emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_SWITCH, 0, key_reg,
++                                                 tbl_reg),
++                          false, 0);
++            }
++          sp = sp_after;
++        }
++      else if (op == SB_aset || op == SB_substring || op == SB_set_marker
++               || op == SB_condition_case)
++        {
++          int dst = sp - 3;
++          struct vloc v0 = vstack[dst];
++          struct vloc v1 = vstack[dst + 1];
++          struct vloc v2 = vstack[dst + 2];
++          uint8_t r0 = 0, r1 = 0, r2 = 0;
++          materialize_vloc (&em, v0, (uint8_t) dst, &r0);
++          if (op == SB_aset && v1.kind == VLOC_CONST && v1.val <= 255)
++            {
++              materialize_vloc (&em, v2, (uint8_t) (dst + 2), &r2);
++              emit_insn2 (&em, REGBC_ENCODE_ABC (ROP_ASET_K, dst, r0,
++                                                 (uint8_t) v1.val),
++                          (regbc_insn) r2);
++            }
++          else
++            {
++              materialize_vloc (&em, v1, (uint8_t) (dst + 1), &r1);
++              materialize_vloc (&em, v2, (uint8_t) (dst + 2), &r2);
++              uint8_t rop = (op == SB_aset) ? ROP_ASET
++                            : (op == SB_substring) ? ROP_SUBSTRING
++                            : (op == SB_set_marker) ? ROP_SET_MARKER
++                            : ROP_CONDCASE_OLD;
++              emit_insn2 (&em, REGBC_ENCODE_ABC (rop, dst, r0, r1),
++                          (regbc_insn) r2);
++            }
++          sp = dst + 1;
++          vstack[dst].kind = VLOC_REG;
++          vstack[dst].val = (uint16_t) dst;
++        }
++      else if (op == SB_list3 || op == SB_list4 || op == SB_listN
++               || op == SB_concat3 || op == SB_concat4 || op == SB_concatN
++               || op == SB_insertN)
++        {
++          int count = (op == SB_list3 || op == SB_concat3) ? 3
++                      : (op == SB_list4 || op == SB_concat4) ? 4
++                      : (int) d.arg;
++          int base = sp - count;
++          if (count > 0)
++            flush_range (&em, vstack, base, sp);
++          uint8_t rop;
++          switch (op)
++            {
++            case SB_list3:   rop = ROP_LIST3;   break;
++            case SB_list4:   rop = ROP_LIST4;   break;
++            case SB_listN:   rop = ROP_LISTN;   break;
++            case SB_concat3: rop = ROP_CONCAT3; break;
++            case SB_concat4: rop = ROP_CONCAT4; break;
++            case SB_concatN: rop = ROP_CONCATN; break;
++            default:         rop = ROP_INSERTN; break;
++            }
++          emit_insn1 (&em, REGBC_ENCODE_ABC (rop, base, base, count),
++                      false, 0);
++          sp = base + 1;
++          vstack[base].kind = VLOC_REG;
++          vstack[base].val = (uint16_t) base;
++        }
++      else
++        {
++          uint8_t rop;
++          uint8_t k_rop = ROP_NOP;
++          if ((rop = nullary_stack_to_reg_op (op)) != ROP_NOP)
++            {
++              emit_insn1 (&em, REGBC_ENCODE_ABC (rop, sp, 0, 0),
++                          true, (uint8_t) sp);
++              vstack[sp].kind = VLOC_REG;
++              vstack[sp].val = (uint16_t) sp;
++              sp++;
++            }
++          else if ((rop = unary_stack_to_reg_op (op)) != ROP_NOP)
++            {
++              int dst = sp - 1;
++              uint8_t r0 = 0;
++              materialize_vloc (&em, vstack[dst], (uint8_t) dst, &r0);
++              emit_insn1 (&em, REGBC_ENCODE_ABC (rop, dst, r0, 0),
++                          true, (uint8_t) dst);
++              vstack[dst].kind = VLOC_REG;
++              vstack[dst].val = (uint16_t) dst;
++            }
++          else if ((rop = binary_stack_to_reg_op (op, &k_rop)) != ROP_NOP)
++            {
++              int dst = sp - 2;
++              struct vloc lhs = vstack[dst];
++              struct vloc rhs = vstack[dst + 1];
++              /* Specialize constant right operand when k_rop exists and k<256.
++                 For EQ (which is symmetric and cannot signal), also commute
++                 constant left operand.  */
++              if (k_rop != ROP_NOP && rhs.kind == VLOC_CONST && rhs.val <= 255)
++                {
++                  uint8_t rb = 0;
++                  materialize_vloc (&em, lhs, (uint8_t) dst, &rb);
++                  emit_insn1 (&em, REGBC_ENCODE_ABC (k_rop, dst, rb,
++                                                     (uint8_t) rhs.val),
++                              true, (uint8_t) dst);
++                }
++              else if (op == SB_eq && lhs.kind == VLOC_CONST && lhs.val <= 255
++                       && rhs.kind == VLOC_REG)
++                {
++                  emit_insn1 (&em, REGBC_ENCODE_ABC (ROP_EQ_K, dst,
++                                                     (uint8_t) rhs.val,
++                                                     (uint8_t) lhs.val),
++                              true, (uint8_t) dst);
++                }
++              else
++                {
++                  uint8_t rb = 0, rc_reg = 0;
++                  materialize_vloc (&em, lhs, (uint8_t) dst, &rb);
++                  materialize_vloc (&em, rhs, (uint8_t) (dst + 1), &rc_reg);
++                  emit_insn1 (&em, REGBC_ENCODE_ABC (rop, dst, rb, rc_reg),
++                              true, (uint8_t) dst);
++                }
++              sp = dst + 1;
++              vstack[dst].kind = VLOC_REG;
++              vstack[dst].val = (uint16_t) dst;
++            }
++          else
++            {
++              em.oom = true;
++              break;
++            }
++        }
++
++      if (em.oom)
++        break;
++
++      /* Flush before falling through into a block leader.  */
++      if (!d.is_uncond && next_pc < byte_len && is_target[next_pc])
++        flush_range (&em, vstack, 0, sp);
++
++      pc = next_pc;
++    }
++
++  /* Patch all branch & handler targets.  */
++  if (!em.oom)
++    {
++      for (uint32_t i = 0; i < em.nfixups; i++)
++        {
++          struct branch_fixup f = em.fixups[i];
++          uint32_t target_rpc = byte_to_reg[f.target_byte_pc];
++          if (target_rpc == REGBC_INVALID_PC || target_rpc >= em.len)
++            {
++              em.oom = true;
++              break;
++            }
++          if (f.is_full_word)
++            em.out[f.insn_word_idx] = target_rpc;
++          else
++            {
++              if (target_rpc > 0xffffu)
++                {
++                  em.oom = true;
++                  break;
++                }
++              em.out[f.insn_word_idx]
++                = REGBC_PATCH_Bx (em.out[f.insn_word_idx], target_rpc);
++            }
++        }
++    }
++
++  struct regbc_code *result = NULL;
++  if (!em.oom && em.len > 0)
++    {
++      result = calloc (1, sizeof (struct regbc_code));
++      if (result)
++        {
++          result->insns = em.out;
++          em.out = NULL;
++          result->ninsns = em.len;
++          result->nops_reg = em.nops_reg;
++          result->nops_stack = nops_stack;
++          result->num_regs = (uint32_t) peak_sp;
++          result->min_const_len = min_const_len;
++          result->byte_len = byte_len;
++          if (has_switch)
++            {
++              /* Keep only verified switch target entries to prevent runtime
++                 mutation of a jump table from jumping to bad stack depths.  */
++              for (uint32_t i = 0; i < byte_len; i++)
++                if (!is_switch_target[i])
++                  byte_to_reg[i] = REGBC_INVALID_PC;
++              result->byte_to_reg_pc = byte_to_reg;
++              byte_to_reg = NULL;
++            }
++          if (em.ncall_ics > 0)
++            {
++              result->call_ics = calloc (em.ncall_ics,
++                                         sizeof (struct regbc_call_ic));
++              if (result->call_ics)
++                result->ncall_ics = em.ncall_ics;
++              else
++                em.oom = true;
++            }
++          if (!em.oom && em.npending_switches > 0)
++            {
++              result->switches = calloc (em.npending_switches,
++                                         sizeof (struct regbc_switch));
++              if (!result->switches)
++                em.oom = true;
++              else
++                {
++                  result->nswitches = em.npending_switches;
++                  for (uint16_t si = 0; si < em.npending_switches; si++)
++                    {
++                      struct pending_switch ps = em.pending_switches[si];
++                      struct Lisp_Hash_Table *h = ps.ht;
++                      uint32_t cap = 4;
++                      while (cap < (uint32_t) (h->count * 2))
++                        cap <<= 1;
++                      uint8_t shift = 64;
++                      for (uint32_t tmp = cap; tmp > 1; tmp >>= 1)
++                        shift--;
++                      struct regbc_sw_slot *slots
++                        = malloc (cap * sizeof *slots);
++                      if (!slots)
++                        {
++                          em.oom = true;
++                          break;
++                        }
++                      for (uint32_t k = 0; k < cap; k++)
++                        {
++                          slots[k].key = HASH_UNUSED_ENTRY_KEY;
++                          slots[k].target_rpc = 0;
++                        }
++                      bool sw_ok = true;
++                      bool all_fwd = true;
++                      uint32_t mask = cap - 1;
++                      DOHASH (h, k, v)
++                        {
++                          if (!FIXNATP (v))
++                            { sw_ok = false; break; }
++                          EMACS_INT bpc = XFIXNAT (v);
++                          if (bpc < 0 || (uint32_t) bpc >= byte_len
++                              || !result->byte_to_reg_pc
++                              || result->byte_to_reg_pc[bpc] == REGBC_INVALID_PC)
++                            { sw_ok = false; break; }
++                          uint32_t trpc = result->byte_to_reg_pc[bpc];
++                          if (trpc <= ps.insn_pc)
++                            all_fwd = false;
++                          uint32_t idx
++                            = (uint32_t) (((uintptr_t) XLI (k)
++                                           * 11400714819323198485ULL)
++                                          >> shift);
++                          while (!BASE_EQ (slots[idx].key,
++                                           HASH_UNUSED_ENTRY_KEY))
++                            idx = (idx + 1) & mask;
++                          slots[idx].key = k;
++                          slots[idx].target_rpc = trpc;
++                        }
++                      result->switches[si] = (struct regbc_switch) {
++                        .orig_table = ps.orig_table,
++                        .orig_ht = h,
++                        .slots = slots,
++                        .mask = mask,
++                        .const_idx = ps.const_idx,
++                        .shift = shift,
++                        .all_forward = all_fwd,
++                        .valid = sw_ok
++                      };
++                      if (sw_ok)
++                        regbc_switch_ht_bloom
++                          |= 1ULL << ((((uintptr_t) h * 11400714819323198485ULL)
++                                       >> 58) & 63);
++                    }
++                }
++            }
++          if (em.oom)
++            {
++              regbc_code_free (result);
++              result = NULL;
++            }
++        }
++    }
++
++  free (em.out);
++  free (em.fixups);
++  free (em.pending_switches);
++  free (entry_sp);
++  free (is_target);
++  free (is_switch_target);
++  free (insn_len);
++  free (worklist);
++  free (byte_to_reg);
++  free (last_const_at);
++  return result;
++}
++
++/* =========================================================================
++   Public Cache Entry Point & Introspection
++   ========================================================================= */
++
++struct regbc_code *
++regbc_get_or_compile (Lisp_Object fun, Lisp_Object bytestr,
++                      ptrdiff_t args_template)
++{
++  const struct Lisp_String *s = XSTRING (bytestr);
++  uint16_t init_sp
++    = (uint16_t) ((args_template >> 8) + ((args_template & 128) ? 1 : 0));
++
++  /* Fast-path lookup without allocating on hit.  */
++  if (regbc_table)
++    {
++      size_t mask = regbc_table_cap - 1;
++      size_t idx = regbc_hash_idx (s, regbc_table_shift);
++      for (;;)
++        {
++          struct regbc_cache_entry *e = &regbc_table[idx];
++          if (e->state == REGBC_SLOT_OCCUPIED && e->key == s)
++            {
++              if (e->code)
++                {
++                  struct regbc_code *rc = e->code;
++                  if (e->init_sp == init_sp
++                      && (uint32_t) ASIZE (AREF (fun, CLOSURE_CONSTANTS))
++                         >= rc->min_const_len
++                      && XFIXNAT (AREF (fun, CLOSURE_STACK_DEPTH))
++                         >= (EMACS_INT) rc->num_regs)
++                    return rc;
++                  stat_fallbacks++;
++                  return NULL;
++                }
++              if (e->rejected)
++                {
++                  stat_fallbacks++;
++                  return NULL;
++                }
++              e->calls++;
++              if ((EMACS_INT) e->calls < byte_code_register_threshold)
++                {
++                  stat_fallbacks++;
++                  return NULL;
++                }
++              struct regbc_code *rc = regbc_compile (fun, bytestr, init_sp);
++              if (rc)
++                {
++                  e->code = rc;
++                  e->init_sp = init_sp;
++                  stat_compiled++;
++                  stat_insns_stack += rc->nops_stack;
++                  stat_insns_reg += rc->nops_reg;
++                  stat_words_reg += rc->ninsns;
++                  return rc;
++                }
++              e->rejected = true;
++              stat_rejected++;
++              stat_fallbacks++;
++              return NULL;
++            }
++          if (e->state == REGBC_SLOT_EMPTY)
++            break;
++          idx = (idx + 1) & mask;
++        }
++    }
++
++  struct regbc_cache_entry *e = regbc_table_find_or_insert (s, true);
++  if (!e)
++    {
++      stat_fallbacks++;
++      return NULL;
++    }
++
++  e->calls = 1;
++  if ((EMACS_INT) e->calls < byte_code_register_threshold)
++    {
++      stat_fallbacks++;
++      return NULL;
++    }
++
++  struct regbc_code *rc = regbc_compile (fun, bytestr, init_sp);
++  if (rc)
++    {
++      e->code = rc;
++      e->init_sp = init_sp;
++      stat_compiled++;
++      stat_insns_stack += rc->nops_stack;
++      stat_insns_reg += rc->nops_reg;
++      stat_words_reg += rc->ninsns;
++      return rc;
++    }
++
++  e->rejected = true;
++  stat_rejected++;
++  stat_fallbacks++;
++  return NULL;
++}
++
++static const char *const regbc_op_names[ROP_COUNT] = {
++#define RDEFINE(name) [name] = #name,
++  REGBC_OPS
++#undef RDEFINE
++};
++
++static bool
++regbc_op_is_2word (uint8_t op)
++{
++  switch (op)
++    {
++    case ROP_CALL:
++    case ROP_CALL_K:
++    case ROP_CALL_WIDE:
++    case ROP_JEQ_EQ:      case ROP_JNEQ_EQ:
++    case ROP_JEQ_EQ_K:    case ROP_JNEQ_EQ_K:
++    case ROP_JEQ_NUM:     case ROP_JNE_NUM:
++    case ROP_JLSS_NUM:    case ROP_JNLSS_NUM:
++    case ROP_JLE_NUM:     case ROP_JNLE_NUM:
++    case ROP_JGTR_NUM:    case ROP_JNGTR_NUM:
++    case ROP_JGE_NUM:     case ROP_JNGE_NUM:
++    case ROP_JEQ_NUM_K:   case ROP_JNE_NUM_K:
++    case ROP_JLSS_NUM_K:  case ROP_JNLSS_NUM_K:
++    case ROP_JLE_NUM_K:   case ROP_JNLE_NUM_K:
++    case ROP_JGTR_NUM_K:  case ROP_JNGTR_NUM_K:
++    case ROP_JGE_NUM_K:   case ROP_JNGE_NUM_K:
++    case ROP_PUSH_CONDCASE:
++    case ROP_PUSH_CATCH:
++    case ROP_CONDCASE_OLD:
++    case ROP_ASET:        case ROP_ASET_K:
++    case ROP_SUBSTRING:   case ROP_SET_MARKER:
++      return true;
++    default:
++      return false;
++    }
++}
++
++Lisp_Object
++regbc_stats_plist (void)
++{
++  return CALLN (Flist,
++                intern (":compiled"),      make_int (stat_compiled),
++                intern (":rejected"),      make_int (stat_rejected),
++                intern (":fallbacks"),     make_int (stat_fallbacks),
++                intern (":invalidations"), make_int (stat_invalidations),
++                intern (":cached"),        make_int (regbc_table_count),
++                intern (":insns-stack"),   make_int (stat_insns_stack),
++                intern (":insns-reg"),     make_int (stat_insns_reg),
++                intern (":words-reg"),     make_int (stat_words_reg));
++}
++
++Lisp_Object
++regbc_disassemble_string (Lisp_Object fun)
++{
++  if (SYMBOLP (fun))
++    fun = Findirect_function (fun, Qnil);
++  if (!CLOSUREP (fun) || !STRINGP (AREF (fun, CLOSURE_CODE)))
++    error ("Not a byte-code function");
++
++  Lisp_Object bytestr = AREF (fun, CLOSURE_CODE);
++  Lisp_Object arglist = AREF (fun, CLOSURE_ARGLIST);
++  ptrdiff_t args_template = FIXNUMP (arglist) ? XFIXNUM (arglist) : 0;
++  uint16_t init_sp
++    = (uint16_t) ((args_template >> 8) + ((args_template & 128) ? 1 : 0));
++
++  struct regbc_code *rc = regbc_compile (fun, bytestr, init_sp);
++  if (!rc)
++    return Qnil;
++
++  size_t cap = (size_t) rc->ninsns * 48 + 128;
++  char *buf = malloc (cap);
++  if (!buf)
++    {
++      regbc_code_free (rc);
++      memory_full (cap);
++    }
++
++  size_t off = (size_t) snprintf (
++    buf, cap,
++    ";; regbc: stack_ops=%u reg_ops=%u words=%u regs=%u init_sp=%u\n",
++    rc->nops_stack, rc->nops_reg, rc->ninsns, rc->num_regs, init_sp);
++
++  for (uint32_t i = 0; i < rc->ninsns; )
++    {
++      regbc_insn w = rc->insns[i];
++      uint8_t op = REGBC_OP (w);
++      const char *name = (op < ROP_COUNT) ? regbc_op_names[op] : "ROP_?";
++      int n = 0;
++      if (regbc_op_is_2word (op) && i + 1 < rc->ninsns)
++        {
++          n = snprintf (buf + off, cap - off,
++                        "%4u: %-24s a=%u b=%u c=%u w1=%u\n",
++                        i, name, REGBC_A (w), REGBC_B (w), REGBC_C (w),
++                        rc->insns[i + 1]);
++          i += 2;
++        }
++      else
++        {
++          n = snprintf (buf + off, cap - off,
++                        "%4u: %-24s a=%u b=%u c=%u (bx=%u)\n",
++                        i, name, REGBC_A (w), REGBC_B (w), REGBC_C (w),
++                        REGBC_Bx (w));
++          i += 1;
++        }
++      if (n > 0 && off + (size_t) n < cap)
++        off += (size_t) n;
++    }
++
++  Lisp_Object out = make_string (buf, (ptrdiff_t) off);
++  free (buf);
++  regbc_code_free (rc);
++  return out;
++}
+diff --git a/src/regbc.h b/src/regbc.h
+new file mode 100644
+index 00000000000..7e7fbc1c9de
+--- /dev/null
++++ b/src/regbc.h
+@@ -0,0 +1,383 @@
++/* Register-based bytecode representation and translator for GNU Emacs.
++
++   This is a private execution cache: canonical stack bytecode in
++   PVEC_CLOSURE slot CLOSURE_CODE is never mutated or exposed differently
++   to Lisp, disassemble, bytecomp, print, equal, or pdumper.  */
++
++#ifndef EMACS_REGBC_H
++#define EMACS_REGBC_H
++
++#include "lisp.h"
++#include <stdint.h>
++
++#define REGBC_LIKELY(x)   likely (x)
++#define REGBC_UNLIKELY(x) (!likely (!(x)))
++
++/* 32-bit fixed-width register instructions:
++     iABC: [ op:8 | A:8 | B:8 | C:8 ]
++     iABx: [ op:8 | A:8 | Bx:16     ]
++   Some instructions (fused compare-and-branch, ternary ops, handler push,
++   wide call) consume one additional 32-bit word immediately following.  */
++typedef uint32_t regbc_insn;
++
++#define REGBC_OP(i)   ((uint8_t) ((i) & 0xffu))
++#define REGBC_A(i)    ((uint8_t) (((i) >> 8) & 0xffu))
++#define REGBC_B(i)    ((uint8_t) (((i) >> 16) & 0xffu))
++#define REGBC_C(i)    ((uint8_t) (((i) >> 24) & 0xffu))
++#define REGBC_Bx(i)   ((uint16_t) (((i) >> 16) & 0xffffu))
++
++#define REGBC_ENCODE_ABC(op, a, b, c)                                   \
++  ((regbc_insn) (((uint32_t) (uint8_t) (op))                            \
++                 | (((uint32_t) (uint8_t) (a)) << 8)                    \
++                 | (((uint32_t) (uint8_t) (b)) << 16)                   \
++                 | (((uint32_t) (uint8_t) (c)) << 24)))
++
++#define REGBC_ENCODE_ABx(op, a, bx)                                     \
++  ((regbc_insn) (((uint32_t) (uint8_t) (op))                            \
++                 | (((uint32_t) (uint8_t) (a)) << 8)                    \
++                 | (((uint32_t) (uint16_t) (bx)) << 16)))
++
++#define REGBC_PATCH_A(insn, new_a)                                      \
++  (((insn) & ~0xff00u) | (((uint32_t) (uint8_t) (new_a)) << 8))
++
++#define REGBC_PATCH_Bx(insn, new_bx)                                    \
++  (((insn) & 0xffffu) | (((uint32_t) (uint16_t) (new_bx)) << 16))
++
++#define REGBC_MAX_REGS   255
++#define REGBC_MAX_INSNS  65535
++#define REGBC_MAX_CONSTS 65535
++#define REGBC_INVALID_PC UINT32_MAX
++
++#define REGBC_OPS                               \
++  RDEFINE (ROP_NOP)                             \
++  RDEFINE (ROP_MOV)                             \
++  RDEFINE (ROP_LOADK)                           \
++                                                \
++  /* Dynamic variables & specpdl.  */           \
++  RDEFINE (ROP_VARREF)                          \
++  RDEFINE (ROP_VARSET)                          \
++  RDEFINE (ROP_VARBIND)                         \
++  RDEFINE (ROP_UNBIND)                          \
++                                                \
++  /* Calls & returns.  */                       \
++  RDEFINE (ROP_CALL)                            \
++  RDEFINE (ROP_CALL_K)                          \
++  RDEFINE (ROP_CALL_WIDE)                       \
++  RDEFINE (ROP_RETURN)                          \
++                                                \
++  /* Branches & switch.  */                     \
++  RDEFINE (ROP_JMP)                             \
++  RDEFINE (ROP_JFALSE)                          \
++  RDEFINE (ROP_JTRUE)                           \
++  RDEFINE (ROP_JEQ_EQ)                          \
++  RDEFINE (ROP_JNEQ_EQ)                         \
++  RDEFINE (ROP_JEQ_EQ_K)                        \
++  RDEFINE (ROP_JNEQ_EQ_K)                       \
++  RDEFINE (ROP_JEQ_NUM)                         \
++  RDEFINE (ROP_JNE_NUM)                         \
++  RDEFINE (ROP_JLSS_NUM)                        \
++  RDEFINE (ROP_JNLSS_NUM)                       \
++  RDEFINE (ROP_JLE_NUM)                         \
++  RDEFINE (ROP_JNLE_NUM)                        \
++  RDEFINE (ROP_JGTR_NUM)                        \
++  RDEFINE (ROP_JNGTR_NUM)                       \
++  RDEFINE (ROP_JGE_NUM)                         \
++  RDEFINE (ROP_JNGE_NUM)                        \
++  RDEFINE (ROP_JEQ_NUM_K)                       \
++  RDEFINE (ROP_JNE_NUM_K)                       \
++  RDEFINE (ROP_JLSS_NUM_K)                      \
++  RDEFINE (ROP_JNLSS_NUM_K)                     \
++  RDEFINE (ROP_JLE_NUM_K)                       \
++  RDEFINE (ROP_JNLE_NUM_K)                      \
++  RDEFINE (ROP_JGTR_NUM_K)                      \
++  RDEFINE (ROP_JNGTR_NUM_K)                     \
++  RDEFINE (ROP_JGE_NUM_K)                       \
++  RDEFINE (ROP_JNGE_NUM_K)                      \
++  RDEFINE (ROP_SWITCH)                          \
++  RDEFINE (ROP_SWITCH_K)                        \
++  RDEFINE (ROP_SWITCH_FAST)                     \
++                                                \
++  /* Handlers & unwind.  */                     \
++  RDEFINE (ROP_PUSH_CONDCASE)                   \
++  RDEFINE (ROP_PUSH_CATCH)                      \
++  RDEFINE (ROP_POP_HANDLER)                     \
++  RDEFINE (ROP_UNWIND_PROTECT)                  \
++  RDEFINE (ROP_SAVE_EXCURSION)                  \
++  RDEFINE (ROP_SAVE_CURRENT_BUFFER)             \
++  RDEFINE (ROP_SAVE_RESTRICTION)                \
++  RDEFINE (ROP_SAVE_WINDOW_EXCURSION)           \
++  RDEFINE (ROP_CATCH_OLD)                       \
++  RDEFINE (ROP_CONDCASE_OLD)                    \
++  RDEFINE (ROP_TEMP_OUT_SETUP)                  \
++  RDEFINE (ROP_TEMP_OUT_SHOW)                   \
++  RDEFINE (ROP_INTERACTIVE_P)                   \
++                                                \
++  /* Unary ops: R[A] = op(R[B]).  */            \
++  RDEFINE (ROP_CAR)                             \
++  RDEFINE (ROP_CDR)                             \
++  RDEFINE (ROP_CAR_SAFE)                        \
++  RDEFINE (ROP_CDR_SAFE)                        \
++  RDEFINE (ROP_NOT)                             \
++  RDEFINE (ROP_SYMBOLP)                         \
++  RDEFINE (ROP_CONSP)                           \
++  RDEFINE (ROP_STRINGP)                         \
++  RDEFINE (ROP_LISTP)                           \
++  RDEFINE (ROP_NUMBERP)                         \
++  RDEFINE (ROP_INTEGERP)                        \
++  RDEFINE (ROP_ADD1)                            \
++  RDEFINE (ROP_SUB1)                            \
++  RDEFINE (ROP_NEGATE)                          \
++  RDEFINE (ROP_LENGTH)                          \
++  RDEFINE (ROP_NREVERSE)                        \
++  RDEFINE (ROP_LIST1)                           \
++  RDEFINE (ROP_SYMBOL_VALUE)                    \
++  RDEFINE (ROP_SYMBOL_FUNCTION)                 \
++  RDEFINE (ROP_GOTO_CHAR)                       \
++  RDEFINE (ROP_INSERT1)                         \
++  RDEFINE (ROP_CHAR_AFTER)                      \
++  RDEFINE (ROP_INDENT_TO)                       \
++  RDEFINE (ROP_SET_BUFFER)                      \
++  RDEFINE (ROP_FORWARD_CHAR)                    \
++  RDEFINE (ROP_FORWARD_WORD)                    \
++  RDEFINE (ROP_FORWARD_LINE)                    \
++  RDEFINE (ROP_CHAR_SYNTAX)                     \
++  RDEFINE (ROP_END_OF_LINE)                     \
++  RDEFINE (ROP_MATCH_BEGINNING)                 \
++  RDEFINE (ROP_MATCH_END)                       \
++  RDEFINE (ROP_UPCASE)                          \
++  RDEFINE (ROP_DOWNCASE)                        \
++                                                \
++  /* Nullary ops: R[A] = op().  */              \
++  RDEFINE (ROP_POINT)                           \
++  RDEFINE (ROP_POINT_MAX)                       \
++  RDEFINE (ROP_POINT_MIN)                       \
++  RDEFINE (ROP_FOLLOWING_CHAR)                  \
++  RDEFINE (ROP_PRECEDING_CHAR)                  \
++  RDEFINE (ROP_CURRENT_COLUMN)                  \
++  RDEFINE (ROP_EOLP)                            \
++  RDEFINE (ROP_EOBP)                            \
++  RDEFINE (ROP_BOLP)                            \
++  RDEFINE (ROP_BOBP)                            \
++  RDEFINE (ROP_CURRENT_BUFFER)                  \
++  RDEFINE (ROP_WIDEN)                           \
++                                                \
++  /* Binary ops: R[A] = op(R[B], R[C]/K[C]).  */\
++  RDEFINE (ROP_EQ)                              \
++  RDEFINE (ROP_EQ_K)                            \
++  RDEFINE (ROP_EQUAL)                           \
++  RDEFINE (ROP_MEMQ)                            \
++  RDEFINE (ROP_MEMBER)                          \
++  RDEFINE (ROP_ASSQ)                            \
++  RDEFINE (ROP_CONS)                            \
++  RDEFINE (ROP_LIST2)                           \
++  RDEFINE (ROP_NTH)                             \
++  RDEFINE (ROP_ELT)                             \
++  RDEFINE (ROP_NTHCDR)                          \
++  RDEFINE (ROP_NCONC)                           \
++  RDEFINE (ROP_AREF)                            \
++  RDEFINE (ROP_AREF_K)                          \
++  RDEFINE (ROP_SETCAR)                          \
++  RDEFINE (ROP_SETCDR)                          \
++  RDEFINE (ROP_SET)                             \
++  RDEFINE (ROP_FSET)                            \
++  RDEFINE (ROP_GET)                             \
++  RDEFINE (ROP_EQLSIGN)                         \
++  RDEFINE (ROP_EQLSIGN_K)                       \
++  RDEFINE (ROP_GTR)                             \
++  RDEFINE (ROP_GTR_K)                           \
++  RDEFINE (ROP_LSS)                             \
++  RDEFINE (ROP_LSS_K)                           \
++  RDEFINE (ROP_LEQ)                             \
++  RDEFINE (ROP_LEQ_K)                           \
++  RDEFINE (ROP_GEQ)                             \
++  RDEFINE (ROP_GEQ_K)                           \
++  RDEFINE (ROP_PLUS)                            \
++  RDEFINE (ROP_PLUS_K)                          \
++  RDEFINE (ROP_DIFF)                            \
++  RDEFINE (ROP_DIFF_K)                          \
++  RDEFINE (ROP_MULT)                            \
++  RDEFINE (ROP_MULT_K)                          \
++  RDEFINE (ROP_QUO)                             \
++  RDEFINE (ROP_REM)                             \
++  RDEFINE (ROP_MAX)                             \
++  RDEFINE (ROP_MIN)                             \
++  RDEFINE (ROP_STRING_EQL)                      \
++  RDEFINE (ROP_STRING_LSS)                      \
++  RDEFINE (ROP_CONCAT2)                         \
++  RDEFINE (ROP_SKIP_CHARS_FWD)                  \
++  RDEFINE (ROP_SKIP_CHARS_BWD)                  \
++  RDEFINE (ROP_BUFFER_SUBSTRING)                \
++  RDEFINE (ROP_DELETE_REGION)                   \
++  RDEFINE (ROP_NARROW_TO_REGION)                \
++                                                \
++  /* Ternary ops (2-word): [op, A, B, C] + [D]. */\
++  RDEFINE (ROP_ASET)                            \
++  RDEFINE (ROP_ASET_K)                          \
++  RDEFINE (ROP_SUBSTRING)                       \
++  RDEFINE (ROP_SET_MARKER)                      \
++                                                \
++  /* N-ary contiguous slice ops: R[A] = op(C, &R[B]). */\
++  RDEFINE (ROP_LIST3)                           \
++  RDEFINE (ROP_LIST4)                           \
++  RDEFINE (ROP_LISTN)                           \
++  RDEFINE (ROP_CONCAT3)                         \
++  RDEFINE (ROP_CONCAT4)                         \
++  RDEFINE (ROP_CONCATN)                         \
++  RDEFINE (ROP_INSERTN)
++
++enum regbc_op
++{
++#define RDEFINE(name) name,
++  REGBC_OPS
++#undef RDEFINE
++  ROP_COUNT
++};
++
++struct regbc_sw_slot
++{
++  Lisp_Object key;
++  uint32_t target_rpc;
++};
++
++struct regbc_switch
++{
++  Lisp_Object orig_table;             /* Identity check vs vectorp[const_idx]. */
++  const struct Lisp_Hash_Table *orig_ht;
++  struct regbc_sw_slot *slots;        /* Open-addressed power-of-2 table.      */
++  uint32_t mask;
++  uint16_t const_idx;                 /* Fallback constant index in vectorp.   */
++  uint8_t shift;
++  bool all_forward;                   /* All targets > switch PC.              */
++  bool valid;                         /* Cleared if orig_ht mutated or swept.  */
++};
++
++struct regbc_call_ic
++{
++  Lisp_Object fun;                    /* Cached PVEC_CLOSURE identity.         */
++  struct regbc_code *rc;              /* Cached register bytecode.             */
++  Lisp_Object *vectorp;               /* Cached CLOSURE_CONSTANTS contents.    */
++  ptrdiff_t args_template;            /* Cached XFIXNUM(CLOSURE_ARGLIST).      */
++  EMACS_INT max_stack;                /* Cached XFIXNAT(CLOSURE_STACK_DEPTH).  */
++  uint64_t epoch;                     /* Valid iff == regbc_cache_epoch.       */
++};
++
++struct regbc_code
++{
++  regbc_insn *insns;
++  uint32_t ninsns;           /* Number of 32-bit words in INSNS.  */
++  uint32_t nops_reg;         /* Logical register instruction count.  */
++  uint32_t nops_stack;       /* Original stack instruction count.  */
++  uint32_t num_regs;         /* Verified frame slot requirement (<= max_stack). */
++  uint32_t min_const_len;    /* Minimum CLOSURE_CONSTANTS length required.  */
++  uint32_t byte_len;         /* Original bytecode byte length.  */
++  uint32_t *byte_to_reg_pc;  /* Optional map for ROP_SWITCH (length byte_len). */
++  struct regbc_switch *switches;
++  uint16_t nswitches;
++  struct regbc_call_ic *call_ics;
++  uint16_t ncall_ics;
++  struct regbc_code *next_retired;
++};
++
++enum regbc_entry_state
++{
++  REGBC_SLOT_EMPTY = 0,
++  REGBC_SLOT_OCCUPIED = 1,
++  REGBC_SLOT_TOMBSTONE = 2
++};
++
++struct regbc_cache_entry
++{
++  const struct Lisp_String *key;
++  struct regbc_code *code;   /* NULL while counting calls or if rejected.  */
++  uint32_t calls;
++  uint16_t init_sp;
++  uint8_t state;
++  bool rejected;
++};
++
++extern struct regbc_cache_entry *regbc_table;
++extern size_t regbc_table_mask;
++extern unsigned int regbc_table_shift;
++extern uint64_t regbc_cache_epoch;
++extern uint64_t regbc_switch_ht_bloom;
++
++/* Lookup or lazily compile register bytecode for FUN / BYTESTR.
++   Returns NULL if FUN is rejected/ineligible or below threshold.  */
++extern struct regbc_code *regbc_get_or_compile (Lisp_Object fun,
++                                                Lisp_Object bytestr,
++                                                ptrdiff_t args_template);
++
++/* Ultra-fast inline open-addressing cache lookup; falls back to
++   regbc_get_or_compile only on miss or uncompiled entry.  */
++static inline struct regbc_code *
++regbc_lookup_fast (Lisp_Object fun, Lisp_Object bytestr,
++                   ptrdiff_t args_template)
++{
++  struct regbc_cache_entry *tbl = regbc_table;
++  if (tbl)
++    {
++      const struct Lisp_String *s = XSTRING (bytestr);
++      size_t mask = regbc_table_mask;
++      size_t idx = (((uintptr_t) s * 11400714819323198485ULL)
++                    >> regbc_table_shift) & mask;
++      for (;;)
++        {
++          struct regbc_cache_entry *e = &tbl[idx];
++          if (e->key == s)
++            {
++              struct regbc_code *rc = e->code;
++              uint16_t init_sp = (uint16_t) ((args_template >> 8)
++                                             + ((args_template & 128) ? 1 : 0));
++              if (rc && e->init_sp == init_sp
++                  && (uint32_t) ASIZE (AREF (fun, CLOSURE_CONSTANTS))
++                     >= rc->min_const_len
++                  && XFIXNAT (AREF (fun, CLOSURE_STACK_DEPTH))
++                     >= (EMACS_INT) rc->num_regs)
++                return rc;
++              if (e->rejected)
++                return NULL;
++              break;
++            }
++          if (e->state == REGBC_SLOT_EMPTY)
++            break;
++          idx = (idx + 1) & mask;
++        }
++    }
++  return regbc_get_or_compile (fun, bytestr, args_template);
++}
++
++/* Invalidate cached entry when a pinned bytecode string is swept or mutated.  */
++extern void regbc_invalidate_string (const struct Lisp_String *s);
++
++/* Invalidate pre-compiled ROP_SWITCH_FAST tables referencing hash table H.  */
++extern void regbc_invalidate_hash_table (const struct Lisp_Hash_Table *h);
++
++static inline void
++regbc_maybe_invalidate_hash_table (const struct Lisp_Hash_Table *h)
++{
++  if (REGBC_UNLIKELY (regbc_switch_ht_bloom != 0))
++    {
++      uint64_t bit
++        = 1ULL << ((((uintptr_t) h * 11400714819323198485ULL) >> 58) & 63);
++      if (REGBC_UNLIKELY (regbc_switch_ht_bloom & bit))
++        regbc_invalidate_hash_table (h);
++    }
++}
++
++/* Free retired regbc_code entries no longer referenced by any live bc_frame.  */
++extern void regbc_sweep_retired (void);
++
++/* Callback implemented in bytecode.c to check if CODE is live on any bc_frame. */
++extern bool regbc_code_active_p (const struct regbc_code *code);
++
++/* Reset cache cleanly after pdumper load (or via internal-regbc-reset).  */
++extern void regbc_reset_cache (void);
++
++/* Lisp-facing inspection & stats helpers (registered in syms_of_bytecode).  */
++extern Lisp_Object regbc_stats_plist (void);
++extern Lisp_Object regbc_disassemble_string (Lisp_Object fun);
++
++/* Runtime controls (byte_code_register_vm, byte_code_register_threshold)
++   are declared via globals.h from DEFVAR_BOOL / DEFVAR_INT in bytecode.c.  */
++
++#endif /* EMACS_REGBC_H */
+diff --git a/test/src/regbc-tests.el b/test/src/regbc-tests.el
+new file mode 100644
+index 00000000000..0afd718b4c7
+--- /dev/null
++++ b/test/src/regbc-tests.el
+@@ -0,0 +1,439 @@
++;;; regbc-tests.el --- Tests for register-based bytecode VM  -*- lexical-binding: t; -*-
++
++(require 'ert)
++(require 'cl-lib)
++(require 'disass)
++
++(defun regbc-test--compile (form)
++  "Byte-compile lambda FORM with lexical binding enabled."
++  (let ((lexical-binding t))
++    (byte-compile form)))
++
++(defun regbc-test--compile-dyn (form)
++  "Byte-compile lambda FORM with dynamic binding."
++  (let ((lexical-binding nil))
++    (byte-compile form)))
++
++(defun regbc-test--check-equiv (fn &rest args)
++  "Run byte-compiled FN on ARGS under stack VM and register VM; assert equal."
++  (let* ((stack-res (let ((byte-code-register-vm nil))
++                      (apply fn args)))
++         (reg-res   (let ((byte-code-register-vm t))
++                      (apply fn args))))
++    (should (equal stack-res reg-res))
++    reg-res))
++
++(defun regbc-test--check-error-equiv (fn &rest args)
++  "Assert FN on ARGS signals the same error symbol under stack and register VMs."
++  (let ((stack-err (condition-case err
++                       (let ((byte-code-register-vm nil))
++                         (apply fn args)
++                         :no-error)
++                     (error (car err))))
++        (reg-err   (condition-case err
++                       (let ((byte-code-register-vm t))
++                         (apply fn args)
++                         :no-error)
++                     (error (car err)))))
++    (should-not (eq stack-err :no-error))
++    (should (eq stack-err reg-err))))
++
++(ert-deftest regbc-arithmetic-and-overflow ()
++  "Test fixnum, bignum overflow, float, and marker arithmetic."
++  (let ((fn (regbc-test--compile
++             (lambda (a b)
++               (list (+ a b) (- a b) (* a b) (/ a b) (% a b)
++                     (1+ a) (1- a) (- a) (max a b) (min a b)
++                     (+ a 7) (- a 7) (* a 3))))))
++    (should (equal (regbc-test--check-equiv fn 42 5)
++                   '(47 37 210 8 2 43 41 -42 42 5 49 35 126)))
++    ;; Bignum overflow paths
++    (regbc-test--check-equiv fn most-positive-fixnum 2)
++    (regbc-test--check-equiv fn most-negative-fixnum -1)
++    (regbc-test--check-equiv fn most-negative-fixnum 2)
++    ;; Division by zero error parity
++    (regbc-test--check-error-equiv fn 10 0))
++  ;; Float arithmetic paths (% is integer-only in Elisp)
++  (let ((fn-flt (regbc-test--compile
++                 (lambda (a b)
++                   (list (+ a b) (- a b) (* a b) (/ a b)
++                         (1+ a) (1- a) (- a) (max a b) (min a b)
++                         (+ a 1.5) (- a 1.5) (* a 2.0))))))
++    (regbc-test--check-equiv fn-flt 3.5 1.25))
++  ;; Marker arithmetic
++  (with-temp-buffer
++    (insert "abcdefghij")
++    (let ((m1 (copy-marker 3))
++          (m2 (copy-marker 8))
++          (fn (regbc-test--compile
++               (lambda (x y) (list (+ x y) (- y x) (< x y) (= x 3))))))
++      (should (equal (regbc-test--check-equiv fn m1 m2) '(11 5 t t))))))
++
++(ert-deftest regbc-fused-compare-branch-nan ()
++  "Verify IEEE-754 NaN behavior for all fused compare-and-branch opcodes."
++  (let ((nan 0.0e+NaN)
++        (fn (regbc-test--compile
++             (lambda (a b)
++               (list
++                (if (< a b) 'lt 'nlt)
++                (if (<= a b) 'le 'nle)
++                (if (> a b) 'gt 'ngt)
++                (if (>= a b) 'ge 'nge)
++                (if (= a b) 'eq 'neq)
++                (if (not (< a b)) 'nlt2 'lt2)
++                (if (not (<= a b)) 'nle2 'le2)
++                (if (not (> a b)) 'ngt2 'gt2)
++                (if (not (>= a b)) 'nge2 'ge2)
++                (if (not (= a b)) 'neq2 'eq2)
++                ;; Constant-right (_K) fused branches
++                (if (< a 1.0) 'k-lt 'k-nlt)
++                (if (<= a 1.0) 'k-le 'k-nle)
++                (if (> a 1.0) 'k-gt 'k-ngt)
++                (if (>= a 1.0) 'k-ge 'k-nge)
++                (if (= a 1.0) 'k-eq 'k-neq)
++                (if (eq a 'foo) 'eqk 'neqk)
++                (if (eq 'foo a) 'eqkl 'neqkl))))))
++    (regbc-test--check-equiv fn 1 2)
++    (regbc-test--check-equiv fn 2 2)
++    (regbc-test--check-equiv fn 3 2)
++    (regbc-test--check-equiv fn 1.0 1.0)
++    (regbc-test--check-equiv fn nan 1.0)
++    (regbc-test--check-equiv fn 1.0 nan)
++    (regbc-test--check-equiv fn nan nan)
++    (regbc-test--check-equiv fn 1.0e+INF -1.0e+INF)
++    (regbc-test--check-equiv fn -0.0 0.0)
++    (let ((fn-sym (regbc-test--compile
++                   (lambda (x)
++                     (list (if (eq x 'foo) 1 2)
++                           (if (eq 'foo x) 3 4)
++                           (if (not (eq x 'foo)) 5 6))))))
++      (regbc-test--check-equiv fn-sym 'foo)
++      (regbc-test--check-equiv fn-sym 'bar))))
++
++(ert-deftest regbc-car-cdr-nil-and-errors ()
++  "Verify car/cdr on nil explicitly writes nil even when dst != src, and errors on non-list."
++  (let ((fn (regbc-test--compile
++             (lambda (x)
++               (let ((r 'sentinel-non-nil))
++                 (setq r (car x))
++                 (let ((r2 'sentinel2))
++                   (setq r2 (cdr x))
++                   (list r r2 (car-safe x) (cdr-safe x))))))))
++    (should (equal (regbc-test--check-equiv fn nil) '(nil nil nil nil)))
++    (should (equal (regbc-test--check-equiv fn '(1 . 2)) '(1 2 1 2)))
++    (regbc-test--check-error-equiv fn 123)))
++
++(ert-deftest regbc-aliasing-stack-set-and-discardN ()
++  "Stress virtual-stack alias eviction on Bstack_set and BdiscardN preserve-TOS."
++  (let ((fn (regbc-test--compile
++             (lambda (a b c)
++               ;; Push a before mutating a, push b before mutating b, etc.
++               (let ((r1 (list a (setq a (+ a 10)) a b (setq b (+ b 20)) b)))
++                 ;; Nested let produces BdiscardN with preserve-TOS bit (0x80)
++                 (let ((r2 (+ (let ((x (* a 2)) (y (* b 3)) (z c))
++                                (+ x y z))
++                              a b)))
++                   ;; Short-circuit and/or (goto-if-nil-else-pop / nonnil-else-pop)
++                   (let ((r3 (list (and a b c)
++                                   (and a nil c)
++                                   (or nil nil b)
++                                   (or nil a c))))
++                     (list r1 r2 r3 a b c))))))))
++    (regbc-test--check-equiv fn 1 2 3)
++    (regbc-test--check-equiv fn 5 7 9)))
++
++(ert-deftest regbc-lists-vectors-records-strings ()
++  "Test list/vector/record/string opcodes including listN, concatN, aref/aset."
++  (let ((fn (regbc-test--compile
++             (lambda (v s)
++               (let ((orig0 (aref v 0))
++                     (orig2 (aref v 2))
++                     (dyn-idx 1))
++                 (aset v 0 (+ orig0 100))
++                 (aset v dyn-idx (* (aref v dyn-idx) 2))
++                 (let ((l (list 1 2 3 4 5 6)))
++                   (setcar l 99)
++                   (setcdr (nthcdr 4 l) '(60))
++                   (list orig0 orig2
++                         (aref v 0) (aref v 1)
++                         (nth 2 l) (elt l 5) (length l)
++                         (nreverse (copy-sequence '(a b c)))
++                         (memq 'b '(a b c))
++                         (member "y" '("x" "y" "z"))
++                         (assq 'k '((j . 1) (k . 2)))
++                         (concat "a" "b")
++                         (concat "a" "b" "c")
++                         (concat "a" "b" "c" "d")
++                         (concat "a" "b" "c" "d" "e" "f")
++                         (substring s 1 4)
++                         (upcase s) (downcase "XYZ")
++                         (string= s "hello") (string< "abc" "abd"))))))))
++    (let ((v1 (vector 10 20 30))
++          (v2 (vector 10 20 30)))
++      (let ((r1 (let ((byte-code-register-vm nil)) (funcall fn v1 "hello")))
++            (r2 (let ((byte-code-register-vm t))   (funcall fn v2 "hello"))))
++        (should (equal r1 r2))
++        (should (equal v1 v2)))))
++  ;; Out-of-range and bad index errors
++  (let ((bad-aref (regbc-test--compile (lambda (v i) (aref v i))))
++        (bad-aset (regbc-test--compile (lambda (v i x) (aset v i x)))))
++    (regbc-test--check-error-equiv bad-aref [1 2] 5)
++    (regbc-test--check-error-equiv bad-aref [1 2] 'not-int)
++    (regbc-test--check-error-equiv bad-aset [1 2] 5 9)
++    (regbc-test--check-error-equiv bad-aset [1 2] 'not-int 9)))
++
++(ert-deftest regbc-buffer-ops ()
++  "Test buffer movement, editing, narrowing, markers, and match ops."
++  (let ((fn (regbc-test--compile
++             (lambda ()
++               (with-temp-buffer
++                 (insert "hello" " " "world\n" "line2\n" "line3")
++                 (goto-char (point-min))
++                 (let ((b0 (bobp))
++                       (c0 (following-char)))
++                   (forward-char 5)
++                   (let ((p1 (point))
++                         (cp (preceding-char))
++                         (ca (char-after (point)))
++                         (col (current-column)))
++                     (end-of-line)
++                     (let ((e1 (eolp)))
++                       (forward-line 1)
++                       (let ((b1 (bolp))
++                             (sub (buffer-substring (point) (+ (point) 5))))
++                         (save-excursion
++                           (save-restriction
++                             (narrow-to-region (point) (+ (point) 5))
++                             (let ((pm (point-min)) (px (point-max)))
++                               (widen)
++                               (list b0 c0 p1 cp ca col e1 b1 sub pm px
++                                     (eobp)
++                                     (save-current-buffer
++                                       (eq (current-buffer) (current-buffer))))))))))))))))
++    (regbc-test--check-equiv fn)))
++
++(ert-deftest regbc-closures-arity-and-dynbind ()
++  "Test make-closure shared code, &optional/&rest, dynamic binding, and arity errors."
++  (let ((maker (regbc-test--compile
++                (lambda (start step)
++                  (let ((acc start))
++                    (lambda (&optional inc &rest more)
++                      (setq acc (+ acc (or inc step) (length more)))
++                      acc))))))
++    (let* ((byte-code-register-vm t)
++           (c1 (funcall maker 10 1))
++           (c2 (funcall maker 100 5)))
++      ;; Sibling closures share CLOSURE_CODE
++      (should (eq (aref c1 1) (aref c2 1)))
++      (should (= (funcall c1) 11))
++      (should (= (funcall c2) 105))
++      (should (= (funcall c1 4 'a 'b) 17))
++      (should (= (funcall c2 10) 115))))
++  ;; Wrong number of arguments
++  (let ((fn (regbc-test--compile (lambda (a b) (+ a b)))))
++    (regbc-test--check-error-equiv fn 1)
++    (regbc-test--check-error-equiv fn 1 2 3))
++  ;; Dynamic binding varref/varset/varbind/unbind
++  (defvar regbc-test--dynvar 10)
++  (let ((fn (regbc-test--compile-dyn
++             (lambda (x)
++               (let ((regbc-test--dynvar (+ regbc-test--dynvar x)))
++                 (setq regbc-test--dynvar (* regbc-test--dynvar 2))
++                 regbc-test--dynvar)))))
++    (should (= (regbc-test--check-equiv fn 5) 30))
++    (should (= regbc-test--dynvar 10))))
++
++(ert-deftest regbc-condition-case-catch-unwind ()
++  "Test condition-case, catch/throw, unwind-protect, and local mutation before signal."
++  (let ((fn (regbc-test--compile
++             (lambda (mode)
++               (let ((log nil)
++                     (x 1))
++                 (let ((res
++                        (catch 'outer
++                          (condition-case err
++                              (unwind-protect
++                                  (progn
++                                    (setq x 42)
++                                    (cond
++                                     ((eq mode 'ok) (+ x 8))
++                                     ((eq mode 'div0) (/ 1 0))
++                                     ((eq mode 'signal) (error "boom-%d" x))
++                                     ((eq mode 'throw) (throw 'outer (list 'thrown x)))))
++                                (push (list 'cleanup x) log))
++                            (arith-error (list 'caught-arith x (car err)))
++                            (error (list 'caught-err x (cadr err)))))))
++                   (list res log x)))))))
++    (should (equal (regbc-test--check-equiv fn 'ok) '(50 ((cleanup 42)) 42)))
++    (should (equal (regbc-test--check-equiv fn 'div0)
++                   '((caught-arith 42 arith-error) ((cleanup 42)) 42)))
++    (should (equal (regbc-test--check-equiv fn 'signal)
++                   '((caught-err 42 "boom-42") ((cleanup 42)) 42)))
++    (should (equal (regbc-test--check-equiv fn 'throw)
++                   '((thrown 42) ((cleanup 42)) 42)))))
++
++(ert-deftest regbc-switch-tables ()
++  "Test small eq, large eq, and equal Bswitch jump tables."
++  (let ((small-fn (regbc-test--compile
++                   (lambda (x)
++                     (pcase x ('a 1) ('b 2) ('c 3) (_ 99)))))
++        (large-fn (regbc-test--compile
++                   (lambda (x)
++                     (pcase x
++                       ('k0 0) ('k1 1) ('k2 2) ('k3 3)
++                       ('k4 4) ('k5 5) ('k6 6) ('k7 7)
++                       ('k8 8) ('k9 9) (_ -1)))))
++        (str-fn   (regbc-test--compile
++                   (lambda (x)
++                     (pcase x
++                       ("alpha" 10) ("beta" 20) ("gamma" 30)
++                       ("delta" 40) ("epsilon" 50) ("zeta" 60)
++                       (_ 0))))))
++    (dolist (k '(a b c d))
++      (regbc-test--check-equiv small-fn k))
++    (dolist (k '(k0 k3 k7 k9 other))
++      (regbc-test--check-equiv large-fn k))
++    (dolist (k '("alpha" "delta" "zeta" "missing"))
++      (regbc-test--check-equiv str-fn k))))
++
++(ert-deftest regbc-invariants-disassemble-equal-print ()
++  "Verify CLOSURE_CODE is untouched: aref, equal, prin1/read, disassemble."
++  (let* ((f1 (regbc-test--compile (lambda (x) (+ x 1))))
++         (f2 (regbc-test--compile (lambda (x) (+ x 1))))
++         (orig-code (aref f1 1))
++         (orig-printed (prin1-to-string f1)))
++    ;; Run f1 on register VM, leave f2 unexecuted
++    (let ((byte-code-register-vm t))
++      (should (= (funcall f1 41) 42)))
++    ;; Canonical representation completely unchanged
++    (should (eq (aref f1 1) orig-code))
++    (should (equal f1 f2))
++    (should (equal (prin1-to-string f1) orig-printed))
++    (should (equal (read orig-printed) f1))
++    ;; Standard disassemble works
++    (with-temp-buffer
++      (disassemble-1 f1 0)
++      (should (string-match-p "add1" (buffer-string))))
++    ;; Register disassembly works
++    (let ((rdis (internal-regbc-disassemble f1)))
++      (should (stringp rdis))
++      (should (string-match-p "ROP_ADD1" rdis)))))
++
++(ert-deftest regbc-self-modifying-bytecode-invalidation ()
++  "Mutating a bytecode string via aset must invalidate the cached register code."
++  ;; Compile (lambda (x) (1+ x)); bytes are: stack-ref-0? Actually (lambda (x) (1+ x))
++  ;; is: Bdup (0211) or Badd1 (0124) Breturn (0207).
++  (let* ((fn (make-byte-code 257 (unibyte-string #o124 #o207) [] 2)) ; add1; return
++         (byte-code-register-vm t))
++    (should (= (funcall fn 10) 11))
++    ;; Mutate opcode 0124 (Badd1) -> 0123 (Bsub1) via aset
++    (aset (aref fn 1) 0 #o123)
++    (should (= (funcall fn 10) 9))
++    (garbage-collect)
++    (should (= (funcall fn 10) 9))))
++
++(ert-deftest regbc-malformed-bytecode-fallback ()
++  "Unverifiable/irregular bytecode is cleanly rejected without crashing."
++  ;; Invalid opcode 0 (Bstack_ref) in unreachable? Put invalid opcode 0 at pc 0,
++  ;; or depth mismatch across branches:
++  ;; pc 0: Bdup (sp 1->2), pc 1: Bgotoifnil 4 (sp 2->1, target=4),
++  ;; pc 4: Breturn -> valid; instead mismatch: pc 0: Bgotoifnil 5 (sp 1->0),
++  ;; pc 3: Bconstant 0 (sp 0->1), pc 4: Bconstant 0 (sp 1->2), pc 5: Breturn (merge 0 vs 2!)
++  (let* ((bad (make-byte-code 257
++                              (unibyte-string #o203 5 0 #o300 #o300 #o207)
++                              [42] 4))
++         (before (plist-get (internal-regbc-stats) :rejected)))
++    (should (null (internal-regbc-disassemble bad)))
++    ;; Calling with arg t takes fallthrough path (pushes 42, 42, returns 42)
++    ;; via safe fallback to stack VM!
++    (let ((byte-code-register-vm t))
++      (should (= (funcall bad t) 42)))
++    (should (> (plist-get (internal-regbc-stats) :rejected) before))))
++
++(ert-deftest regbc-deep-recursion-and-gc-stress ()
++  "Stress deep recursion, closure allocation, and GC mid-execution."
++  (let ((fn (regbc-test--compile
++             (lambda (self n acc)
++               (if (= n 0)
++                   acc
++                 (funcall self self (1- n) (cons n acc)))))))
++    (let ((byte-code-register-vm t)
++          (gc-cons-threshold 8000)
++          (max-lisp-eval-depth 3000))
++      (let ((res (funcall fn fn 600 nil)))
++        (should (= (length res) 600))
++        (should (= (car res) 1))
++        (should (= (car (last res)) 600))))))
++
++(ert-deftest regbc-call-ic-fset-and-funcall-backtrace ()
++  "Verify callsite IC invalidates on fset and direct funcall preserves backtrace."
++  (let ((byte-code-register-vm t))
++    (fset 'regbc-test--callee (regbc-test--compile (lambda (x y) (+ x y 1))))
++    (let ((caller (regbc-test--compile
++                   (lambda (n)
++                     (let ((s 0) (i 0))
++                       (while (< i n)
++                         (setq s (regbc-test--callee s i)
++                               i (1+ i)))
++                       s)))))
++      ;; Warm IC with original callee
++      (should (= (funcall caller 10) 55))
++      ;; Redefine callee via fset -> IC must immediately see new function
++      (fset 'regbc-test--callee (regbc-test--compile (lambda (x y) (+ x y 10))))
++      (should (= (funcall caller 10) 145))
++      ;; Also test across GC (epoch bump)
++      (garbage-collect)
++      (should (= (funcall caller 10) 145)))
++    (fmakunbound 'regbc-test--callee))
++  ;; Direct (funcall closure ...) fast path: result, GC, and error unwinding
++  (let* ((k 7)
++         (adder (regbc-test--compile (lambda (a b) (+ a b k))))
++         (boom  (regbc-test--compile (lambda (a b) (if (= b 3) (error "hit-3") (+ a b)))))
++         (runner (regbc-test--compile
++                  (lambda (fn n)
++                    (let ((s 0) (i 0))
++                      (while (< i n)
++                        (setq s (funcall fn s i) i (1+ i)))
++                      s)))))
++    (should (= (regbc-test--check-equiv runner adder 100)
++               (+ (* 100 7) (/ (* 99 100) 2))))
++    ;; Verify error propagation & catch through direct funcall fast path
++    (regbc-test--check-error-equiv runner boom 10)
++    ;; Verify backtrace parity when error is signaled inside (funcall fn ...)
++    (let ((get-bt (lambda (use-reg)
++                    (let ((byte-code-register-vm use-reg)
++                          (frames nil))
++                      (condition-case nil
++                          (handler-bind
++                              ((error (lambda (_)
++                                        (let ((i 0) f)
++                                          (while (setq f (backtrace-frame i))
++                                            (push (nth 1 f) frames)
++                                            (setq i (1+ i)))))))
++                            (funcall runner boom 5))
++                        (error nil))
++                      (nreverse frames)))))
++      (should (equal (funcall get-bt nil) (funcall get-bt t))))))
++
++(ert-deftest regbc-switch-fast-hash-mutation-invalidation ()
++  "Mutating a Bswitch jump table via puthash/remhash must invalidate ROP_SWITCH_FAST."
++  (let* ((fn (regbc-test--compile
++              (lambda (x)
++                (pcase x
++                  ('a 1) ('b 2) ('c 3) ('d 4)
++                  ('e 5) ('f 6) ('g 7) ('h 8) (_ 0)))))
++         (consts (aref fn 2))
++         (ht (cl-find-if #'hash-table-p consts))
++         (byte-code-register-vm t))
++    (should (hash-table-p ht))
++    ;; Warm ROP_SWITCH_FAST
++    (should (= (funcall fn 'a) 1))
++    (should (= (funcall fn 'h) 8))
++    (should (= (funcall fn 'z) 0))
++    ;; Remove 'a from the jump table -> must immediately take default (0)
++    (remhash 'a ht)
++    (should (= (funcall fn 'a) 0))
++    (should (= (funcall fn 'h) 8))))
++
++(provide 'regbc-tests)
++;;; regbc-tests.el ends here
+--
