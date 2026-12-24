@@ -1,15 +1,14 @@
 ;; -*- lexical-binding: t -*-
-(setq custom-file null-device)
 (advice-add 'custom-save-all :override 'ignore)
-(add-to-list 'load-path "~/.emacs.d/lisp")
+(add-to-list 'load-path (expand-file-name "lisp" user-emacs-directory))
 
-(mapc #'require '(package bind-key use-package))
-(push '("melpa" . "http://melpa.org/packages/") package-archives)
+(require 'package)
+(eval-and-compile (setq use-package-always-ensure t))
+(add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
 
 (use-package emacs
-  :ensure nil
   :bind (([remap list-buffers]   . ibuffer)
-         ([rempa kill-buffer]    . kill-current-buffer)
+         ([remap kill-buffer]    . kill-current-buffer)
          ([remap dabbrev-expand] . hippie-expand)
          ("RET"                  . newline-and-indent)
          ("M-K"                  . kill-current-buffer)
@@ -21,13 +20,11 @@
   :custom
   (async-shell-command-buffer 'rename-buffer)
   (auto-save-interval 0)
-  (bidi-display-reordering 'left-to-right)
   (bidi-inhibit-bpa t)
   (bidi-paragraph-direction 'left-to-right)
-  (completion-auto-select)
+  (completion-auto-select t)
   (completion-category-overrides '((file (styles partial-completion))))
   (completion-eager-update t)
-  (completion-eager-display 'auto)
   (completions-format 'vertical)
   (completions-sort 'historical)
   (create-lockfiles nil)
@@ -66,22 +63,19 @@
   (kill-region-dwim 'unix-word)
   (kill-whole-line t)
   (large-file-warning-threshold 100000000)
-  (mac-option-key-is-meta t)
   (make-backup-files nil)
   (max-mini-window-height 0.2)
   (minibuffer-depth-indicate-mode t)
   (minibuffer-visible-completions 'up-down)
-  (mode-line-collapse-minor-modes '(not))
+  (mode-line-collapse-minor-modes t)
   (mode-line-end-spaces nil)
   (mode-line-frame-identification nil)
   (mode-line-position '("%l:%c"))
   (mode-line-modified '("%* "))
   (mode-line-mule-info nil)
   (mode-line-remote nil)
-  (ns-command-modifier 'meta)
   (process-adaptive-read-buffering t)
   (read-buffer-completion-ignore-case t)
-  (read-file-name-completion-ignore-case t)
   (read-process-output-max (* 4 1024 1024))
   (recentf-mode t)
   (recentf-max-saved-items 1000)
@@ -92,7 +86,7 @@
   (ring-bell-function 'ignore)
   (savehist-additional-variables '(search-ring regexp-search-ring kill-ring))
   (save-interprogram-paste-before-kill t)
-  (scroll-conservatively 5)
+  (scroll-conservatively 101)
   (select-active-regions nil)
   (sentence-end-double-space nil)
   (set-mark-command-repeat-pop t)
@@ -104,8 +98,6 @@
   (treesit-font-lock-level 4)
   (truncate-lines t)
   (use-dialog-box nil)
-  (use-package-compute-statistics nil)
-  (use-package-always-ensure t)
   (use-short-answers t)
   (vc-follow-symlinks nil)
   (vc-auto-revert-mode t)
@@ -115,12 +107,14 @@
   (window-combination-resize t)
   (xref-search-program 'ripgrep)
   :config
-  (when-let* ((creds (car (auth-source-search :host "openrouter.ai" :login "apikey"))))
-    (setenv "OPENROUTER_API_KEY" (funcall (plist-get creds :secret))))
+  (when-let* ((secret (auth-source-pick-first-password
+                       :host "openrouter.ai" :login "apikey")))
+    (setenv "OPENROUTER_API_KEY" secret))
   (dolist (m '(delete-selection-mode global-visual-wrap-prefix-mode minibuffer-regexp-mode
                save-place-mode winner-mode savehist-mode))
     (add-hook 'after-init-hook m))
   (defun strip-string-properties ()
+    (require 'cl-lib nil t)
     (setq kill-ring (mapcar #'substring-no-properties (cl-remove-if-not #'stringp kill-ring))))
   (add-hook 'savehist-save-hook 'strip-string-properties)
   (windmove-default-keybindings 'control)
@@ -165,7 +159,7 @@
     (interactive)
     (if (sit-for 0.1)
         (call-interactively (setq this-command M-O-cmd))
-      (with-no-warnings
+      (when (and (boundp 'xterm-function-map) (keymapp xterm-function-map))
         (set-transient-map xterm-function-map))
       (setq unread-command-events (append '(?\e ?O) unread-command-events))))
   (defun call-other-window-if-interactive (&rest _)
@@ -187,34 +181,23 @@
 (use-package browse-url
   :defer t
   :config
-  (advice-add 'browse-url-default-browser :before-until
-              (lambda (url &rest _)
-                (when (getenv "BROWSER")
-                  (call-process (getenv "BROWSER") nil nil nil url)
-                  t))))
+  (when-let* ((browser (getenv "BROWSER")))
+    (setq browse-url-browser-function
+          (lambda (url &rest _)
+            (apply #'start-process "browse-url" nil
+                   (append (split-string-and-unquote browser) (list url)))))))
 (use-package clipetty :hook (after-init . global-clipetty-mode))
+(defun move-to-project-root (o &rest args)
+  (let* ((p (project-current))
+         (default-directory (or (and p (project-root p)) default-directory)))
+    (apply o args)))
 (use-package compile
   :bind (("M-C" . compile) ("M-R" . recompile))
   :custom
   (compilation-environment '("TERM=xterm-256color"))
-  (compilation-always-kill t)
-  (compilation-ask-about-save nil)
-  (compilation-buffer-name-function 'get-idle-compilation--buffer-name)
   (compilation-save-buffers-predicate 'ignore)
   :config
-  (defun get-idle-compilation--buffer-name (name-of-mode)
-    (let ((name (compilation--default-buffer-name name-of-mode)))
-      (or (cl-loop for b in (buffer-list)
-                   with name-re = (concat "^" (regexp-quote name))
-                   when (and (string-match name-re (buffer-name b))
-                             (not (process-live-p (get-buffer-process b))))
-                   return (buffer-name b))
-          (generate-new-buffer-name name))))
-  (advice-add 'compilation-start :around 'move-to-project-root)
-  (defun move-to-project-root (o &rest args)
-    (let* ((p (project-current))
-           (default-directory (or (and p (project-root p)) default-directory)))
-      (apply o args))))
+  (advice-add 'compilation-start :around 'move-to-project-root))
 (use-package consult
   :bind (("C-;" . consult-register-load)
          ("C-:" . consult-register-store)
@@ -240,7 +223,7 @@
          ("M-l"  . consult-line-multi)
          ("M-h"  . consult-isearch-history)
          ("M-q"  . isearch-query-replace)
-         ("M-q"  . isearch-query-replace-regexp))
+         ("M-Q"  . isearch-query-replace-regexp))
   :custom
   (completion-in-region-function 'consult-completion-in-region)
   (consult-async-input-debounce 0.1)
@@ -266,15 +249,14 @@
     (setq consult-toggle-preview-orig consult--preview-function
           consult--preview-function #'ignore)))
 (use-package completion-preview
-  :ensure nil
   :hook (after-init . global-completion-preview-mode)
   :bind ( :map completion-preview-active-mode-map
           ("M-n" . completion-preview-next-candidate)
           ("M-p" . completion-preview-prev-candidate)))
 (use-package display-line-numbers :hook ((text-mode prog-mode) . display-line-numbers--turn-on))
+(defvar diff-mode-map)
 (use-package diffview :after diff-mode :bind (:map diff-mode-map ("|" . diffview-current)))
 (use-package easy-kill
-  :after embark
   :bind ([remap kill-ring-save] . easy-kill)
   :config
   (defun embark-target-easy-kill-region ()
@@ -284,7 +266,7 @@
         (let ((start (car r))
             (end (cdr r)))
         `(region ,(buffer-substring start end) . ,r)))))
-  (with-no-warnings
+  (with-eval-after-load 'embark
     (add-to-list 'embark-target-finders 'embark-target-easy-kill-region)))
 (use-package eglot
   :defer t
@@ -307,7 +289,9 @@
   (add-to-list 'embark-post-action-hooks '(kill-current-buffer embark--restart))
   (push 'embark--xref-push-marker (alist-get 'find-file embark-pre-action-hooks)))
 (use-package embark-consult :after (embark consult))
-(use-package exec-path-from-shell :hook (after-init . exec-path-from-shell-initialize))
+(use-package exec-path-from-shell
+  :if (display-graphic-p)
+  :hook (after-init . exec-path-from-shell-initialize))
 (use-package ghostel
   :bind (("C-`" . ghostel)
          :map ghostel-mode-map
@@ -321,7 +305,6 @@
   :custom
   (ghostel-enable-osc52 t)
   :config
-  (require 'ghostel-compile nil t)
   (advice-add 'ghostel-compile--compilation-start-advice :around 'move-to-project-root))
 (use-package hermit
   :vc (:url "https://github.com/joaotavora/hermit.git" :rev :newest)
@@ -330,6 +313,8 @@
 (use-package icomplete
   :hook (after-init . icomplete-vertical-mode)
   :custom
+  (icomplete-compute-delay 0)
+  (icomplete-matches-format nil)
   (icomplete-show-matches-on-no-input t)
   (icomplete-tidy-shadowed-file-names t)
   :bind ( :map icomplete-minibuffer-map
@@ -360,10 +345,7 @@
      (or cmd (lookup-key global-map (this-command-keys)))
      (file-name-directory (substitute-in-file-name (minibuffer-contents-no-properties))))
     (abort-recursive-edit)))
-(use-package iedit
-  :bind (("C-c E" . iedit-mode)
-         :map isearch-mode-map
-         ("M-e" . iedit-mode-from-isearch)))
+(use-package iedit :bind (:map isearch-mode-map ("M-e" . iedit-mode-from-isearch)))
 (use-package marginalia :hook (after-init . marginalia-mode))
 (use-package mlscroll :hook (after-init . mlscroll-mode))
 (use-package orderless
@@ -395,13 +377,7 @@
 (use-package outline-indent
   :bind (:map outline-indent-minor-mode-map ("S-<tab>" . outline-toggle-children))
   :hook (prog-mode . outline-indent-minor-mode))
-(use-package pdf-tools
-  :if window-system
-  :magic ("%PDF" . pdf-view-mode)
-  :config
-  (pdf-tools-install :no-query))
 (use-package python
-  :ensure nil
   :hook
   (python-base-mode . maybe-set-python-shell-virtualenv-root)
   :custom
@@ -413,4 +389,4 @@
     (when-let* ((dir (and (null python-shell-virtualenv-root)
                           (locate-dominating-file default-directory ".venv/"))))
       (setq-local python-shell-virtualenv-root (expand-file-name ".venv/" dir)))))
-(use-package wgrep)
+(use-package wgrep :defer t)

@@ -1530,6 +1530,11 @@
                   (when (project-current)
                     (setf (caddr r) (project-root (project-current))))
                   r))))
+(use-package pdf-tools
+  :if window-system
+  :magic ("%PDF" . pdf-view-mode)
+  :config
+  (pdf-tools-install :no-query))
 (use-package vterm
   :hook (vterm-mode . (lambda () (setq-local buffer-face-mode-face 'fixed-pitch) (buffer-face-mode 1)))
   :bind ( :map vterm-mode-map      ("C-."  . vterm-copy-mode) ("M-\"" . nil) ("M-:"  . nil)
